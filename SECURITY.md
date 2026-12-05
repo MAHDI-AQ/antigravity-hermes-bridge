@@ -4,14 +4,14 @@
 
 | Version | Supported |
 |---|---|
-| `1.0.x` | Yes |
-| `< 1.0` | No |
+| `2.0.x` | Yes |
+| `< 2.0` | No |
 
 ## Architecture Trust Boundaries
 
 Hermes Swarm operates strictly on **loopback (`127.0.0.1`)** by default:
 
-- `/internal/*` board and wake endpoints require a per-state-directory Bearer token (`internal_token`, mode `0600`) plus strict loopback peer validation.
+- `/internal/*` board and reactive delivery endpoints require a per-worker scoped capability Bearer token (`cap_v1.*`) or per-state-directory Bearer token (`internal_token`, mode `0600`) plus strict loopback peer, Host, Origin/Sec-Fetch-Site CSRF, and `application/json` Content-Type validation.
 - The Antigravity sidecar exposes an in-process UI without unauthenticated remote exposure and enforces 1:1 `conversationId` swarm scoping (`403` on cross-swarm access).
 - `GET /board/member/history` opens the Hermes session SQLite database in **read-only mode (`?mode=ro`)** and exposes redacted transcript fields without secret environment variables.
 

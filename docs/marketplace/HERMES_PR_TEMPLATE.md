@@ -8,28 +8,26 @@ Adds **Antigravity <-> Hermes Bridge** (`antigravity-hermes-bridge`) to the Herm
 
 ## What does this PR do?
 
-Adds `plugin-catalog/antigravity-hermes-bridge.yaml`, pointing to [antigravity-hermes-bridge](https://github.com/MAHDI-AQ/antigravity-hermes-bridge) (`subdir: packages/hermes-bridge`) pinned at commit `<PINNED_40_CHAR_SHA>` (version `1.0.0`). I am the repository maintainer (Rule 5).
+Adds `plugin-catalog/antigravity-hermes-bridge.yaml`, pointing to [antigravity-hermes-bridge](https://github.com/MAHDI-AQ/antigravity-hermes-bridge) (`subdir: packages/hermes-bridge`) pinned at commit `<PINNED_40_CHAR_SHA>` (version `2.0.0`). I am the repository maintainer (Rule 5).
 
 This is an **Antigravity <-> Hermes interoperability bridge** that lets teams pair Antigravity IDE sessions with Hermes Agent workers across local, open-weight, or custom-provider models cleanly through official public plugin surfaces:
 
-- **Format:** Standalone Hermes plugin (`plugin.yaml`, `__init__.py`, `swarm_tools.py`, `README.md`), pure Python standard library (`zero` pip dependencies).
+- **Format:** Standalone Hermes plugin (`plugin.yaml`, `__init__.py`, `swarm_tools.py`, `README.md`, `after-install.md`), pure Python standard library (`zero` pip dependencies).
 - **Declared Tools (`7`):** `swarm_post`, `swarm_read`, `swarm_claim`, `swarm_release`, `swarm_status`, `swarm_wait`, `swarm_channel`.
-- **Conditional Worker Hooks (active only when `HERMES_SWARM_ID` is set):** `post_compaction`, `pre_llm_call`, `pre_verify`, `post_tool_call` (plus `hermes-swarm-bridge.worker` system prompt section via `ctx.register_system_prompt_section`).
+- **Lifecycle Hooks (`3`, `O(1)` dormant outside bound swarm sessions):** `post_compaction`, `pre_llm_call`, `pre_verify` (plus `antigravity-hermes-bridge.worker` system prompt section and `bind_session` / `unbind_session` plugin RPCs).
 - **Companion Requirement:** Pairs with Antigravity IDE + `packages/antigravity-plugin` + `packages/mcp-server` from the same repository.
 
 ## Disclosure (Catalog Rules 3, 7, 9, 11, 12, 13 & 17)
 
-- **Network:** Communicates strictly over loopback (`127.0.0.1`) with the local Swarm HTTP server configured via `HERMES_SWARM_HTTP_URL` using the per-swarm Bearer token (`HERMES_SWARM_HTTP_TOKEN` or `HERMES_SWARM_TOKEN_FILE`). Makes zero external network requests.
-- **Credentials:** Reads no `.env` files, Hermes `auth.json`, browser profiles, keychains, or external credential stores.
-- **Local Footprint:** Reads/writes board state (`board.json`, `board_archive.jsonl`, `board.lock`, capped `logs/bridge.jsonl`) strictly inside `HERMES_SWARM_BOARD_DIR` when disk fallback is enabled.
-- **Execution & Safety:** Pure Python stdlib only; `zero` compiled binaries or `.pyc` files; `zero` runtime patches/rebinds of Hermes core modules; `zero` self-updating code; `swarm_wait` runs strictly in-process via `threading.Event.wait(...)` without bypassing approvals or unattended execution limits.
+- **Network:** Communicates strictly over loopback `http://` (`127.0.0.1`, `localhost`, or `::1`) with HTTP redirects disabled, proxy env bypassed, and zero secondary-token retries on `401`/`403`. Makes zero external network requests and zero off-machine telemetry.
+- **Credentials:** Authenticates with a per-worker scoped capability Bearer token (`cap_v1.*`) bound via `plugin.antigravity-hermes-bridge.bind_session` RPC or explicit `HERMES_SWARM_*` env. Reads no `.env` files, Hermes `auth.json`, browser profiles, keychains, or external credential stores.
+- **Local Footprint:** Persists only active session bindings inside Hermes's own quota-bounded `ctx.state` (`state.json`) with zero direct disk board fallback and zero lockfiles.
+- **Execution & Safety:** Pure Python stdlib only; `zero` compiled binaries or `.pyc` files; `zero` private Hermes imports or runtime core overrides; `zero` self-updating code; `plugins.isolation: host` compatible.
 
 ## Verification
 
-1. `hermes plugins validate packages/hermes-bridge --install-deps` -> `Validation passed.` (0 warnings)
-2. `python scripts/scan_plugin_payloads.py` -> exit `0`
-3. `python scripts/validate_plugin_catalog.py plugin-catalog/antigravity-hermes-bridge.yaml` -> `OK: 1 file(s) valid`
-4. `python -m unittest discover -s packages/hermes-bridge/tests -p "test_*.py" -v` -> `15/15 OK`
+1. `python scripts/prepare_hermes_catalog.py --check-only` -> `ALL HERMES MARKETPLACE CHECKS PASSED` (parity + `validate_plugin_dir` under clean-env & `HERMES_SWARM_ID=probe` + `scan_plugin_payloads.py` + `validate_plugin_catalog.py`)
+2. `python -m unittest discover -s packages/hermes-bridge/tests -p "test_*.py" -v` -> all PASS
 
 ## Checklist
 

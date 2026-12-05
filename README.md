@@ -21,15 +21,15 @@
 
 Teams often want Antigravity IDE for architecture, code review, and interactive UX while running heavy coding, testing, or batch workloads across Hermes Agent with local weights, custom providers, or specialized profiles. **Antigravity ↔ Hermes Bridge** (`hermes-swarm`) links both ecosystems cleanly through one MCP + A2A control plane without modifying either core tool:
 
-- **3-Tier Session-Bound Topology (`1 Conversation = 1 Swarm`):**
-  - **Tier 1 (User + Primary IDE Agent):** Sets goals, initializes the conversation's isolated swarm, spawns one Coordinator subagent, and receives final verified deliverables.
-  - **Tier 2 (Coordinator + Hermes A2A Workers):** Coordinator plans workstreams, locks file scopes (`409` conflict guard), spawns/resumes/hot-swaps models on workers, reviews diffs, and handles blockers.
-  - **Tier 3 (Leaf Subagents):** Workers can delegate bounded read/research tasks via Hermes `delegate_task`, tracked in live telemetry without waking upper tiers.
+- **Peer-to-Peer Session-Bound Topology (`1 Conversation = 1 Swarm`):**
+  - **Primary IDE Agent (`coordinator`):** Sets goals, initializes the conversation's isolated swarm, publishes `set_plan`, manages scope locks (`409` conflict guard), spawns IDE Specialists and Hermes Workers, verifies diffs, closes the swarm, and delivers final results in chat.
+  - **Shared Peer-to-Peer Roster:** IDE Specialists (`invoke_subagent`, registered via `register_member`) and Hermes Workers (`swarm_worker`) share one SQLite-WAL Swarm Board, communicating directly via `@<peer>`, `@#channel`, `@all`, or `@coordinator`.
+  - **Leaf Subagents:** Hermes workers can delegate bounded read/research tasks via Hermes `delegate_task`, tracked in live telemetry and History Tabs without waking peers directly.
 - **Native-Feel Live Agent History Tabs:** Click any worker in the Swarm Board to open a closeable `[● <name> ×]` tab reading Hermes `state.db` (`?mode=ro`) live — complete with collapsible thinking/reasoning blocks, paired tool calls & results, Tier-3 subagent switchers, compaction dividers, and live pulsing tool indicators.
 - **Full Billable Token Economy & Honest TPS/CTX:** Tracks per-step **Total Processed** (`input + cacheRead + cacheWrite + output`), **Pure Uncached Input**, **Cached Input**, **Cache Hit %**, **Turn-Delta TPS** (plus streaming `~t/s` fallback), and true model context windows (`config.yaml` + custom providers, preventing premature `256k` compactions on 1M-context models).
 - **High-Volume Sticky Board UX (`400+` Messages):** Flex App-Shell keeps headers, billable telemetry strip, and filters permanently pinned at the top while rendering large feeds smoothly via windowing (`120` initial messages + `"Show older"`), `#seq` instant jump, `#jump-top`, and `board_archive.jsonl` pagination.
-- **Event-Driven Wakeups & Compaction Resilience:** Sidecar `wakeup_bridge.mjs` wakes sleeping Antigravity coordinators/primaries on `@mentions`; Hermes `post_compaction` / `pre_llm_call` / `pre_verify` / `post_tool_call` hooks preserve swarm identity, scope claims, and read cursors across long-context compactions.
-- **Cross-Platform & Zombie-Safe Lifecycle:** Loopback-only (`127.0.0.1`) Bearer-authenticated internal endpoints, gateway `session.interrupt` + `session.close` + orphan process sweeping on `kill_worker`, and HTTP `403` guards blocking killed workers from posting stale updates.
+- **Reactive Deliveries & Compaction Resilience:** Loopback `/internal/deliveries/*` long-polling and `swarm_wait` deliver peer-to-peer `@mentions` without polling; Hermes `post_compaction` / `pre_llm_call` / `pre_verify` hooks and `bind_session`/`unbind_session` plugin RPCs preserve swarm identity, scope claims, and kill fences across long-context compactions.
+- **Cross-Platform & Zombie-Safe Lifecycle:** Loopback-only (`127.0.0.1`) mandatory CSPRNG Bearer auth + per-worker scoped capability tokens (`cap_v1.*`), gateway `session.interrupt` + `unbind_session` + orphan process sweeping on `kill`, and HTTP `403` guards blocking killed workers from all `/internal/*` endpoints.
 
 ---
 
@@ -37,14 +37,14 @@ Teams often want Antigravity IDE for architecture, code review, and interactive 
 
 ```mermaid
 flowchart LR
-    Primary["Tier 1: Primary IDE Agent"] -->|invoke_subagent| Coord["Tier 2: Coordinator Subagent"]
-    Primary <-->|open_board / sidecar| Sidecar["Antigravity Sidecar (main.mjs + wakeup_bridge.mjs)"]
-    Coord -->|7 MCP Tools| MCP["packages/mcp-server (server.py + runtime.py + http_server.py)"]
-    Sidecar <-->|HTTP / SSE / 1:1 Scoped Proxy| MCP
-    MCP -->|spawn / resume / interrupt| Workers["Tier 2: Hermes Workers"]
+    Primary["Primary IDE Agent (Coordinator)"] -->|invoke_subagent| Specialists["IDE Specialists (registered on board)"]
+    Primary <-->|open_board / read-only sidecar| Sidecar["Antigravity Sidecar (main.mjs + ui/)"]
+    Primary & Specialists -->|7 MCP Tools| MCP["packages/mcp-server (server.py + runtime.py + http_server.py)"]
+    Sidecar <-->|Bearer HTTP / SSE 1:1 Proxy| MCP
+    MCP -->|spawn / resume / interrupt / bind_session| Workers["Hermes Workers"]
     Workers -->|swarm_* tools & hooks| Bridge["packages/hermes-bridge (stdlib-only)"]
-    Bridge <-->|Bearer HTTP + disk fallback| MCP
-    Workers -->|delegate_task| Sub["Tier 3: Leaf Subagents"]
+    Bridge <-->|Scoped cap_v1.* Loopback HTTP| MCP
+    Workers -->|delegate_task| Sub["Leaf Subagents"]
     MCP -.->|"?mode=ro Live History"| StateDB[("Hermes state.db")]
 ```
 
@@ -78,7 +78,7 @@ Then **reload Antigravity** and (if Hermes Gateway is running) restart Hermes Ga
 hermes gateway restart
 ```
 
-> **Native Ecosystem CLIs:** You can also install the Antigravity bundle via `agy plugin install ./packages/antigravity-plugin` and the Hermes plugin via `hermes plugins install https://github.com/MAHDI-AQ/antigravity-hermes-bridge --yes-deps --enable` (alongside `packages/mcp-server` in `mcp_config.json`). See [docs/INSTALL.md](docs/INSTALL.md) for custom paths and details.
+> **Native Ecosystem CLIs:** You can also install the Antigravity bundle via `agy plugin install ./packages/antigravity-plugin` and the Hermes plugin via `hermes plugins install https://github.com/MAHDI-AQ/antigravity-hermes-bridge#packages/hermes-bridge --yes-deps --enable` (alongside `packages/mcp-server` in `mcp_config.json`). See [docs/INSTALL.md](docs/INSTALL.md) for custom paths and details.
 
 ---
 
@@ -98,7 +98,7 @@ returns `"ok": true`, and report any actions needed to reload Antigravity / Herm
 
 - [Installation Guide](docs/INSTALL.md) — Windows, macOS, Linux, custom directories, upgrades, uninstall
 - [AI Agent Installation Playbook](docs/AGENT_INSTALL.md) — Idempotent CLI flags & JSON contract for automated installs
-- [Architecture Reference](docs/ARCHITECTURE.md) — 3-tier topology, A2A runtime, MCP tools, HTTP/SSE routes, wakeup bridge
+- [Architecture Reference](docs/ARCHITECTURE.md) — Peer-to-peer topology, SQLite WAL board store, MCP tools, HTTP/SSE observer & delivery routes
 - [Configuration Reference](docs/CONFIGURATION.md) — All environment variables, ports, timeouts, and context-window resolution
 - [Observer UI Guide](docs/UI_GUIDE.md) — Overview, Sticky Feed, Members, Hive Graph, Telemetry Strip, and Live Agent History Tabs
 - [Contributing](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) · [Security Policy](SECURITY.md)

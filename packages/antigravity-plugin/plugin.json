@@ -8,8 +8,8 @@
   "repository": "https://github.com/MAHDI-AQ/antigravity-hermes-bridge",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Connect Hermes workers to collaborate alongside Antigravity on this workspace",
-    "Check live Hermes worker conversation tabs, tool calls, and token telemetry",
-    "Run parallel isolated workstreams across local and custom-provider Hermes models"
+    "/hermes-swarm Split this feature into parallel architecture, implementation, and verification lanes",
+    "/hermes-swarm Investigate the root cause first with IDE researchers, then patch and verify with Hermes workers",
+    "/hermes-swarm Audit and fix these modules concurrently across isolated worker scopes"
   ]
 }

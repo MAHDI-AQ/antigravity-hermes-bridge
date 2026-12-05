@@ -14,12 +14,12 @@ Hermes Swarm works with zero manual configuration after running `scripts/install
 | `HERMES_A2A_HTTP_PORT` | `0` (ephemeral, `9910` preferred when free) | Port for HTTP/SSE API; discovered automatically by sidecar via `registry.json` |
 | `HERMES_A2A_HTTP_TOKEN` | `<stateDir>/internal_token` | Shared Bearer token protecting `/internal/*` endpoints |
 | `HERMES_A2A_DEFAULT_WORKDIR` | Workspace resolved from MCP | Fallback working directory when `set_workdir` has not been called |
-| `HERMES_SWARM_ROLE_POLICY` | `<ws>/.hermes-swarm/role_policy.json` -> `~/.config/hermes-swarm/role_policy.json` -> `~/.hermes-swarm.json` | Optional local JSON policy separating IDE frontier roles from Hermes execution roles (`enforcement`: `"warn"` / `"reject"` / `"off"`) and setting local `hermes_worker_defaults` |
+| `HERMES_SWARM_ROLE_POLICY` | `~/.config/hermes-swarm/role_policy.json` -> `~/.hermes-swarm.json` | Optional user-level JSON policy separating IDE frontier roles from Hermes execution roles (`enforcement`: `"warn"` / `"reject"` / `"off"`) and setting local `hermes_worker_defaults` |
 | `HERMES_SWARM_URL_HOSTS` | `url_hosts.json` | Optional extra allowlisted hostnames inside observer link detection |
 
 ## Local Role & Model Policy (`~/.config/hermes-swarm/role_policy.json`)
 
-Keep personal IDE tier preferences and Hermes worker model defaults external to any project repo via `~/.config/hermes-swarm/role_policy.json` (or `<workspace>/.hermes-swarm/role_policy.json` / `HERMES_SWARM_ROLE_POLICY`). Example:
+Keep personal IDE tier preferences and Hermes worker model defaults external to any project repo via `~/.config/hermes-swarm/role_policy.json` (or `HERMES_SWARM_ROLE_POLICY`). Untrusted repository workspaces are never read for security/model policy. Example:
 
 ```json
 {
@@ -38,12 +38,11 @@ Keep personal IDE tier preferences and Hermes worker model defaults external to 
   "hermes_worker_defaults": {
     "model": null,
     "provider": null
-  },
-  "hub_and_spoke": true
+  }
 }
 ```
 
-- When `enforcement` is `"reject"`, `swarm_worker(action="spawn")` blocks spawns matching `ide_only_roles` unless `allow_ide_only_role=True` is passed explicitly. Default (when no file exists) is `"warn"`.
+- When `enforcement` is `"reject"`, `swarm_worker(action="spawn")` blocks spawns matching `ide_only_roles` unless `allow_ide_only_role=True` is passed explicitly. Default (when no file exists) is `"off"`.
 - `swarm_manage(action="init"|"status")` and `swarm_catalog()` return the active `role_policy` so Coordinators always see local preferences at runtime.
 
 ---
@@ -68,25 +67,23 @@ custom_providers:
 
 ## Hermes Bridge (`packages/hermes-bridge`)
 
-Workers receive these variables automatically when spawned by `packages/mcp-server`:
+Hermes gateway workers are bound automatically via `plugin.antigravity-hermes-bridge.bind_session` RPC; standalone subprocess workers receive explicit `HERMES_SWARM_*` environment variables when spawned by `packages/mcp-server`:
 
 | Variable | Purpose |
 |---|---|
 | `HERMES_SWARM_ID` | Active 1:1 swarm identifier |
 | `HERMES_SWARM_AGENT` | Worker's roster name on the board |
-| `HERMES_SWARM_ROLE` | Role (`worker`, `verifier`, `researcher`, `monitor`, `narrator`) |
-| `HERMES_SWARM_HTTP_URL` | Loopback HTTP base URL (`http://127.0.0.1:<port>`) |
-| `HERMES_SWARM_TOKEN_FILE` | Path to Bearer token file (`internal_token`) |
-| `HERMES_SWARM_BOARD_DIR` | Fallback directory (`<stateDir>/swarms/<swarmId>`) |
-| `HERMES_SWARM_CONVERSATION_ID` | Bound primary/coordinator conversation ID |
-| `HERMES_SWARM_TASK_ID` / `HERMES_SWARM_CONTEXT_ID` | Tracked A2A task and resume context IDs |
+| `HERMES_SWARM_ROLE` | Role (`worker`, `implementer`, `monitor`, `narrator`) |
+| `HERMES_SWARM_HTTP_URL` | Strict loopback HTTP base URL (`http://127.0.0.1:<port>`) |
+| `HERMES_SWARM_CAP_TOKEN` | Per-worker scoped capability Bearer token (`cap_v1.*`) |
+| `HERMES_SWARM_HTTP_TOKEN` | Fallback Bearer token override when `HERMES_SWARM_CAP_TOKEN` is unset |
+| `HERMES_SWARM_TOKEN_FILE` | Explicit path to a Bearer token file when token env vars are unset |
 
 ### Bridge Lifecycle Hooks
-Registered automatically via `ctx.register_hook(...)` when supported by Hermes:
-- `post_compaction`: Snapshot current swarm/claims/`lastReadSeq` before/after summary flush and log `logs/bridge.jsonl`.
-- `pre_llm_call`: Inject compact swarm briefing back into context immediately following compaction.
-- `pre_verify`: Warn once if unreleased `swarm_claim` locks remain held prior to finishing.
-- `post_tool_call`: Throttled (`15s`) heartbeat update (`lastHeartbeatAt`) on `board.json`.
+Registered unconditionally via `ctx.register_hook(...)` (remaining an `O(1)` no-op outside bound swarm sessions):
+- `post_compaction`: Migrate active session bindings across compaction (`old_session_id -> session_id`) and arm a one-shot post-compaction swarm briefing.
+- `pre_llm_call`: Block execution if a killed worker's binding was revoked; otherwise inject any post-compaction briefing and claim pending `/internal/deliveries/claim` mentions.
+- `pre_verify`: Warn once per turn (`attempt == 0`) if unreleased `swarm_claim` locks remain held prior to finishing.
 
 ---
 

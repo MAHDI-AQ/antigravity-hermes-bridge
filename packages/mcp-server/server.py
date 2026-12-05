@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import OrderedDict
+from contextlib import suppress
 import copy
 import json
 import math
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any
 from urllib.parse import quote
@@ -17,6 +19,8 @@ import weakref
 
 from mcp.server.mcpserver import Context, MCPServer
 
+import antigravity_conv
+import board as board_mod
 import catalog as catalog_mod
 import http_server
 import models
@@ -52,7 +56,7 @@ def _load_role_policy_cached(workspace: str | None = None) -> dict[str, Any]:
         if chosen is None:
             return role_policy_mod.load_role_policy(workspace)
     else:
-        for cand in role_policy_mod.candidate_role_policy_paths(workspace):
+        for cand in role_policy_mod.candidate_role_policy_paths():
             try:
                 if cand.is_file():
                     st = cand.stat()
@@ -62,7 +66,7 @@ def _load_role_policy_cached(workspace: str | None = None) -> dict[str, Any]:
             except OSError:
                 continue
         if chosen is None:
-            return role_policy_mod.load_role_policy(workspace)
+            return role_policy_mod.load_role_policy()
 
     assert chosen is not None and chosen_sig is not None
     cache_key = (env_val, str(chosen), chosen_sig[0], chosen_sig[1])
@@ -81,35 +85,18 @@ def _load_role_policy_cached(workspace: str | None = None) -> dict[str, Any]:
     return policy
 
 ORCHESTRATOR_INSTRUCTIONS = """\
-You are connected to the Hermes A2A Swarm Bridge (`hermes-a2a`), enabling a 3-tier
-1:1 session-bound workflow with a read-only live observer pane ([Hermes Swarm](sidecar://hermes-swarm/swarm_board/)):
-
-1. Tier 1 (`primary` — User + Primary Antigravity session):
-   - Resolve active workspace via `swarm_workspace(action="get_workdir")` (and `set_workdir` if needed).
-   - Initialize this conversation's 1:1 swarm via `swarm_manage(action="init", conversation_id=..., title=..., mission=...)` and put `open_board` on its own line (never a manual board link or command).
-   - Spawn ONE dedicated Tier-2 Coordinator subagent via `invoke_subagent` with `Model="inherit"` (fast/medium dispatcher — NEVER `pro`/XHigh for Coordinator; reserve `pro`/XHigh strictly for Tier-2 IDE Specialists), bind its exact verbatim `conversationId`
-     via `swarm_manage(action="bind_coordinator", conversation_id=..., coordinator_conversation_id=..., model=..., provider=...)` (NEVER hand-type or splice UUID segments), and wait for `@primary` escalations.
-   - Read the project's Obsidian vault (`Handoffs/current.md` and `Lessons/lessons.md`) before starting and write verified receipts/lessons to `Evidence/` / `Handoffs/` before closing.
-2. Tier 2a (`coordinator` + IDE Frontier Subagents via `invoke_subagent(TypeName="self", ...)`):
-   - Coordinator is a **thin, fast dispatcher**: read ONLY the active project vault's `Handoffs/current.md` (if declared) and `hermes-swarm-pane/SKILL.md` once — NEVER read codebase source files, multiple skill manuals, or long logs inline. Within 1–2 turns, dispatch Tier-2 IDE Specialists (`invoke_subagent`, `Model="pro"`) and/or Hermes bricklayers (`swarm_worker`), register IDE members (`register_member`), publish `set_plan`, and block on `swarm_wait`.
-   - Thinking & judgment roles (Research, Architecture/Design, Planning, Specialist Consultation, and Adversarial Verification) belong to **IDE Frontier Subagents** (`invoke_subagent`, `TypeName="self"`, `Model="pro"`), NEVER Coordinator inline reading or cheap Hermes execution workers.
-   - Immediately after spawning any Antigravity IDE subagent with `invoke_subagent`, register it as a first-class board member via `swarm_manage(action="register_member", name=..., role=..., conversation_id="<exact conversationId>", assignment=...)` and include it in `set_plan` so it appears in `Members`, `Overview`, and `Graph` (and mark it `done` / `remove_member` when stopped or complete). Pass `swarm_id` + registered `name` in the subagent's prompt and instruct it to post its concise findings/verdict directly via `swarm_board_post(swarm_id=..., sender="<name>", kind="post", summary="...", details="...")` **without `@mention`ing peers or `@coordinator`** (so Board/Graph show real multi-agent posts without extra wakeup churn).
-   - Inspect `role_policy` returned by `swarm_manage(init|status)` / `swarm_catalog()` so local user preferences (IDE tiers, restricted roles, execution worker model defaults) are always honored.
-   - Because `wakeup_bridge` only wakes `primary` and `coordinator`, Coordinator bridges outputs between IDE subagents and Hermes workers (`@coordinator` only).
-3. Tier 2b (Hermes A2A Execution Workers via `swarm_worker` — `worker|implementer|monitor|narrator`):
-   - Discover available models dynamically via `swarm_catalog()` before spawning workers (or inherit local `role_policy` `hermes_worker_defaults`).
-   - Reserve `swarm_worker` strictly for execution bricklaying: implementing pre-designed specs/patches, running builds, SSH/profiling/benchmark/test loops, and git/CI mechanics.
-   - Publish `swarm_manage(action="set_plan", ...)`, spawn/resume/switch/diff/kill workers via
-     `swarm_worker(...)` (`diff` accepts optional `name`, omitting `name` inspects all workers), manage channels via `swarm_manage(action="channel", ...)`, claim/release
-     scopes via `swarm_board_read(scope_action=...)`, and block zero-cost via `swarm_wait(since=...)`. Note: posting `@<worker>` steers a running Hermes worker on its next tool result (`transform_tool_result` + `pre_llm_call`), whereas `swarm_worker(action="kill", name=...)` is required to hard-abort an in-flight long remote command immediately.
-4. Tier 3 (`subagent` — Hermes `delegate_task` leaf workers):
-   - Spawned exclusively by Tier-2 Hermes workers; surfaced read-only under Members.
+Hermes Swarm Bridge — (/hermes-swarm or active swarm_id ONLY; stay 100% dormant in normal chats):
+1. Dormancy Fence: ONLY call swarm_* tools when the user explicitly invoked /hermes-swarm, a loaded skill instructs you to, or your prompt provides an active swarm_id.
+2. Primary Stays Thin -> Spawn Coordinator: On /hermes-swarm, resolve workspace (`swarm_workspace`), call `swarm_manage(action="init", primary_conversation_id=..., title=..., mission=...)`, spawn ONE Coordinator (`invoke_subagent(TypeName="self", Role="Swarm Coordinator", Model="inherit", Prompt=...)`), call `swarm_manage(action="bind_coordinator", ...)`, print `open_board` on its own line, and return to vanilla chat.
+3. Coordinator Owns Swarm Loop: Background Coordinator reads `role_policy` + `swarm_catalog()`, publishes `set_plan`, launches IDE Specialists + Hermes Workers, loops on `swarm_wait(swarm_id=..., since=..., timeout_seconds=150)`, escalates regressions/anomalies to Frontier IDE Specialists before abandoning an approach, verifies diffs/tests, marks threads done in `set_plan`, leaves the swarm open in standby for inspection & follow-ups (call `swarm_manage(action="close")` ONLY if the user explicitly asks to close/archive), and returns a verified report to Primary.
+4. Shared P2P Board: Register every IDE specialist via `swarm_manage(action="register_member", swarm_id=..., name=..., role=..., conversation_id=..., assignment=...)` alongside Hermes workers (`swarm_worker`); Coordinator, specialists, and workers collaborate actively on the board like a Slack/Jira engineering team via `@peer`, `@#channel`, `@all`, or `@coordinator`.
+5. Channels, Scopes & Follow-ups: Manage channels (`channel`), claim/release scopes (`swarm_board_read`), relay user swarm follow-ups to Coordinator via `send_message`, and present completed reports transparently in chat.
 """
 
 mcp = MCPServer(
     name="hermes-a2a",
-    title="Hermes A2A Swarm Bridge",
-    description="Clean 3-tier 1:1 session-bound A2A v1.0 orchestrator bridge and event-driven Swarm Board for Hermes Agent.",
+    title="Hermes Swarm Bridge",
+    description="Peer-to-peer Antigravity <-> Hermes Swarm control plane and shared event-driven Swarm Board.",
     instructions=ORCHESTRATOR_INSTRUCTIONS,
     version="2.0.0",
 )
@@ -247,6 +234,51 @@ async def _resolve_active_workdir(
     return None, "unset"
 
 
+async def _resolve_via_parent_chain(conv_id: str) -> str | None:
+    """Reconcile active swarms' Antigravity transcripts and re-check conversation_id ownership."""
+    clean = str(conv_id or "").strip()
+    if not clean:
+        return None
+    if hit := await asyncio.to_thread(_swarm_mgr.store.resolve_swarm_for_conversation, clean):
+        return hit
+    active_rows = await asyncio.to_thread(_swarm_mgr.list_swarms, include_archived=False)
+    for row in active_rows:
+        if str(row.get("lifecycle") or "active") != "active":
+            continue
+        if cand_sid := store.sanitize_swarm_id(row.get("swarmId")):
+            await asyncio.to_thread(_swarm_mgr.reconcile_antigravity_subagents, cand_sid)
+    return await asyncio.to_thread(_swarm_mgr.store.resolve_swarm_for_conversation, clean)
+
+
+def _lazy_bind_board_actor_sync(
+    sid: str,
+    actor_name: str | None,
+    *,
+    role: str | None = None,
+    conversation_id: str | None = None,
+) -> None:
+    clean = str(actor_name or "").strip().lstrip("@")
+    if not clean or clean.lower() in ("coordinator", "primary", "all"):
+        return
+    board = _swarm_mgr.board_service.read_board(sid)
+    members = board.get("members") if isinstance(board.get("members"), dict) else {}
+    _, existing = board_mod.find_member_ci(members, clean)
+    clean_cid = str(conversation_id or "").strip() or None
+    if existing is None or (clean_cid and not str(existing.get("conversationId") or "").strip()):
+        _swarm_mgr.board_service.upsert_member(
+            (existing or {}).get("name") or clean,
+            role=role or (existing or {}).get("role") or "engineer",
+            tier=int((existing or {}).get("tier") or 2),
+            runtime=(existing or {}).get("runtime") or "antigravity",
+            state=(existing or {}).get("state") or models.MemberState.WORKING.value,
+            conversation_id=clean_cid or (existing or {}).get("conversationId"),
+            swarm_id=sid,
+        )
+    if clean_cid:
+        with suppress(Exception):
+            _swarm_mgr.store.upsert_meta(sid, extra_conversation_ids=[clean_cid])
+
+
 async def _resolve_mcp_swarm(
     *,
     swarm_id: str | None = None,
@@ -272,12 +304,18 @@ async def _resolve_mcp_swarm(
 
     clean_conv = str(conversation_id or "").strip()
     if clean_conv:
+        if hit := await _resolve_via_parent_chain(clean_conv):
+            rt = await asyncio.to_thread(_swarm_mgr.get_runtime, hit)
+            return hit, rt
         sid = await asyncio.to_thread(_swarm_mgr.resolve_swarm_id, conversation_id=clean_conv)
         rt = await asyncio.to_thread(_swarm_mgr.get_runtime, sid)
         return sid, rt
 
     sess_conv = _get_session_val(ctx, "conversation_id")
     if sess_conv:
+        if hit := await _resolve_via_parent_chain(sess_conv):
+            rt = await asyncio.to_thread(_swarm_mgr.get_runtime, hit)
+            return hit, rt
         sid = await asyncio.to_thread(_swarm_mgr.resolve_swarm_id, conversation_id=sess_conv)
         rt = await asyncio.to_thread(_swarm_mgr.get_runtime, sid)
         return sid, rt
@@ -286,6 +324,32 @@ async def _resolve_mcp_swarm(
     if sess_sid:
         rt = await asyncio.to_thread(_swarm_mgr.get_runtime, sess_sid)
         return sess_sid, rt
+
+    if workspace and str(workspace).strip():
+        ws_active = [
+            r for r in await asyncio.to_thread(_swarm_mgr.list_swarms, include_archived=False, workspace=workspace)
+            if str(r.get("lifecycle") or "active") == "active"
+        ]
+        if len(ws_active) == 1 and (ws_sid := store.sanitize_swarm_id(ws_active[0].get("swarmId"))):
+            rt = await asyncio.to_thread(_swarm_mgr.get_runtime, ws_sid)
+            return ws_sid, rt
+        if len(ws_active) > 1:
+            ids = ", ".join(str(r.get("swarmId")) for r in ws_active)
+            raise ValueError(f"Multiple active swarms for workspace ({ids}); pass swarm_id or conversation_id.")
+        sid = await asyncio.to_thread(_swarm_mgr.resolve_swarm_id, workspace=workspace)
+        rt = await asyncio.to_thread(_swarm_mgr.get_runtime, sid)
+        return sid, rt
+
+    active_all = [
+        r for r in await asyncio.to_thread(_swarm_mgr.list_swarms, include_archived=False)
+        if str(r.get("lifecycle") or "active") == "active" and str(r.get("swarmId") or "") != "default"
+    ]
+    if len(active_all) == 1 and (only_sid := store.sanitize_swarm_id(active_all[0].get("swarmId"))):
+        rt = await asyncio.to_thread(_swarm_mgr.get_runtime, only_sid)
+        return only_sid, rt
+    if len(active_all) > 1:
+        ids = ", ".join(str(r.get("swarmId")) for r in active_all)
+        raise ValueError(f"Multiple active swarms ({ids}); pass swarm_id or conversation_id.")
 
     sid = await asyncio.to_thread(_swarm_mgr.resolve_swarm_id, workspace=workspace)
     rt = await asyncio.to_thread(_swarm_mgr.get_runtime, sid)
@@ -405,7 +469,7 @@ async def swarm_workspace(
                     active_ids.add(str(wcfg["worker_name"]))
                 if t.get("id"):
                     active_ids.add(str(t["id"]))
-        res = await worktree_mod.prune_worktrees(prune_root, active_ids=active_ids)
+        res = await worktree_mod.prune_worktrees(prune_root, active_ids=active_ids, swarm_id=sid)
         return _json_str({"swarmId": sid, **res})
 
     raise ValueError(f"Unsupported swarm_workspace action: {action!r}")
@@ -421,6 +485,7 @@ async def swarm_manage(
     workspace: str | None = None,
     primary_conversation_id: str | None = None,
     coordinator_conversation_id: str | None = None,
+    member_conversation_id: str | None = None,
     conversation_id: str | None = None,
     project_id: str | None = None,
     name: str | None = None,
@@ -430,7 +495,9 @@ async def swarm_manage(
     runtime: str | None = None,
     channels: list[str] | None = None,
     model: str | None = None,
+    effort: str | None = None,
     provider: str | None = None,
+    prompt: str | None = None,
     plan: dict[str, Any] | None = None,
     op: str | None = None,
     channel: str | None = None,
@@ -439,7 +506,7 @@ async def swarm_manage(
     states: list[str] | None = None,
     ctx: Context | None = None,
 ) -> str:
-    """Manage 1:1 session-bound swarm lifecycle (`init|title|bind_coordinator|register_member|remove_member|set_plan|status|clear_finished|channel`)."""
+    """(/hermes-swarm or active swarm_id only) Manage 1:1 session-bound swarm lifecycle (`init|title|bind_coordinator|register_member|spawn_specialist|remove_member|set_plan|status|clear_finished|channel|close`)."""
     act = str(action or "status").strip().lower()
     resolved_ws, _ = await _resolve_active_workdir(workspace, ctx)
     resolved_ws = runtime_mod._canonical_workspace_path(resolved_ws) if resolved_ws else None
@@ -488,11 +555,18 @@ async def swarm_manage(
             "role_policy": await asyncio.to_thread(_load_role_policy_cached, meta.get("workspace") or resolved_ws),
         })
 
-    lookup_conv = (
-        primary_conversation_id or conversation_id or coordinator_conversation_id
-        if act != "bind_coordinator"
-        else (primary_conversation_id or _get_session_val(ctx, "conversation_id") or conversation_id or coordinator_conversation_id)
-    )
+    if act in ("register_member", "add_member"):
+        # Never resolve the swarm from the new child member's `conversation_id` (causes orphan swarms).
+        lookup_conv = primary_conversation_id or _get_session_val(ctx, "conversation_id")
+    elif act == "bind_coordinator":
+        lookup_conv = (
+            primary_conversation_id
+            or _get_session_val(ctx, "conversation_id")
+            or conversation_id
+            or coordinator_conversation_id
+        )
+    else:
+        lookup_conv = primary_conversation_id or conversation_id or coordinator_conversation_id
     sid, rt = await _resolve_mcp_swarm(
         swarm_id=swarm_id,
         conversation_id=lookup_conv,
@@ -553,6 +627,7 @@ async def swarm_manage(
             tier=2,
             runtime="antigravity",
             state=models.MemberState.WORKING.value,
+            killed=False,
             conversation_id=ccid,
             model=eff_model,
             provider=eff_provider,
@@ -578,7 +653,7 @@ async def swarm_manage(
         if not clean_name:
             raise ValueError("`name` is required for action='register_member'.")
         eff_runtime = str(runtime or "antigravity").strip().lower() or "antigravity"
-        cid = str(conversation_id or coordinator_conversation_id or "").strip() or None
+        cid = str(member_conversation_id or conversation_id or coordinator_conversation_id or "").strip() or None
         existing_meta = await asyncio.to_thread(_swarm_mgr.store.read_meta, sid)
         prim_for_check = str(primary_conversation_id or (existing_meta or {}).get("primaryConversationId") or "").strip() or None
         coord_for_check = str((existing_meta or {}).get("coordinatorConversationId") or "").strip() or None
@@ -647,6 +722,93 @@ async def swarm_manage(
             resp_reg["auto_corrected_from"] = auto_corrected_cid_from
         return _json_str(resp_reg)
 
+    if act == "spawn_specialist":
+        clean_name = str(name or "").strip().lstrip("@")
+        if not clean_name:
+            raise ValueError("`name` is required for action='spawn_specialist'.")
+        raw_prompt = str(prompt or assignment or "").strip()
+        if not raw_prompt:
+            raise ValueError("`prompt` is required for action='spawn_specialist'.")
+        eff_model = antigravity_conv.resolve_specialist_model(model, effort)
+        existing_meta = await asyncio.to_thread(_swarm_mgr.store.read_meta, sid) or models.default_swarm_meta(sid)
+        prim_for_check = str(primary_conversation_id or existing_meta.get("primaryConversationId") or "").strip() or None
+        coord_for_check = str(existing_meta.get("coordinatorConversationId") or "").strip() or None
+        ls_addr, csrf_tok = await asyncio.to_thread(
+            antigravity_conv.discover_ls_endpoint,
+            verify_conv_id=coord_for_check or prim_for_check,
+        )
+        eff_proj = str(project_id or existing_meta.get("projectId") or os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip() or None
+        if not eff_proj and (coord_for_check or prim_for_check):
+            with suppress(Exception):
+                gconv = await asyncio.to_thread(
+                    antigravity_conv.call_conversation_service,
+                    ls_addr,
+                    csrf_tok,
+                    "GetConversation",
+                    {"conversationId": coord_for_check or prim_for_check},
+                )
+                eff_proj = str(((gconv.get("conversation") or {}).get("metadata") or {}).get("projectId") or "").strip() or None
+        eff_role = models.normalize_member_role(role or "researcher", runtime="antigravity")
+        board_now = await asyncio.to_thread(_swarm_mgr.board_service.read_board, sid)
+        head_seq = _swarm_mgr.board_service.head_seq(board_now)
+        wrapped_prompt = (
+            f"You are `@{clean_name}` (role: `{eff_role}`, model: `{eff_model}`) on Swarm `{sid}`"
+            + (f" (`workdir`: `{existing_meta.get('workspace') or resolved_ws}`)" if (existing_meta.get("workspace") or resolved_ws) else "")
+            + ".\n"
+            + f"Read the board (`swarm_board_read(swarm_id=\"{sid}\", agent=\"{clean_name}\")`), execute your assignment, "
+            + f"post results via `swarm_board_post(swarm_id=\"{sid}\", sender=\"{clean_name}\", sender_role=\"{eff_role}\", summary=\"[done] ...\")`, "
+            + f"and stay parked on `swarm_wait(swarm_id=\"{sid}\", target=\"{clean_name}\", since={head_seq})` until follow-ups or close.\n\n"
+            + f"### Assignment\n{raw_prompt}"
+        )
+        create_payload: dict[str, Any] = {
+            "title": str(title or f"[{clean_name}] {eff_role}"),
+            "tags": [f"swarm:{sid}", "hermes-swarm-specialist"],
+            "model": eff_model,
+            "prompt": [{"text": wrapped_prompt}],
+        }
+        if eff_proj:
+            create_payload["projectId"] = eff_proj
+        created = await asyncio.to_thread(
+            antigravity_conv.call_conversation_service,
+            ls_addr,
+            csrf_tok,
+            "CreateConversation",
+            create_payload,
+        )
+        conv_obj = created.get("conversation") if isinstance(created.get("conversation"), dict) else {}
+        conv_id = str(conv_obj.get("id") or "").strip()
+        if not conv_id:
+            raise RuntimeError(f"ConversationService/CreateConversation returned no conversation.id: {created!r}")
+        tier_num = 1 if ("neon" in eff_model or "carbon" in eff_model) else 2
+        member_rec = await asyncio.to_thread(
+            _swarm_mgr.board_service.upsert_member,
+            clean_name,
+            role=eff_role,
+            tier=tier_num,
+            runtime="antigravity",
+            state=models.MemberState.WORKING.value,
+            assignment=assignment or raw_prompt[:200],
+            channels=channels,
+            conversation_id=conv_id,
+            model=eff_model,
+            provider="antigravity-conv",
+            swarm_id=sid,
+        )
+        meta = await asyncio.to_thread(
+            _swarm_mgr.store.upsert_meta,
+            sid,
+            project_id=eff_proj,
+            extra_conversation_ids=[conv_id],
+        )
+        return _json_str({
+            "swarm_id": sid,
+            "open_board": _OPEN_BOARD_LINK,
+            "conversation_id": conv_id,
+            "model": eff_model,
+            "member": member_rec,
+            "meta": meta,
+        })
+
     if act in ("remove_member", "unregister_member"):
         clean_name = str(name or "").strip().lstrip("@")
         if not clean_name:
@@ -657,15 +819,28 @@ async def swarm_manage(
         prev_mem = (board_doc.get("members") or {}).get(clean_name) if isinstance(board_doc.get("members"), dict) else None
         prev_runtime = str((prev_mem or {}).get("runtime") or runtime or "antigravity").strip().lower() or "antigravity"
         prev_role = str((prev_mem or {}).get("role") or role or "engineer")
-        member_rec = await asyncio.to_thread(
-            _swarm_mgr.board_service.upsert_member,
-            clean_name,
-            role=prev_role,
-            runtime=prev_runtime,
-            state=eff_state_raw,
-            killed=is_killed,
-            swarm_id=sid,
-        )
+        if is_killed:
+            kill_res = await asyncio.to_thread(
+                _swarm_mgr.board_service.kill_member,
+                clean_name,
+                role=prev_role,
+                runtime=prev_runtime,
+                swarm_id=sid,
+            )
+            member_rec = kill_res["member"]
+            prev_cid = str((prev_mem or {}).get("conversationId") or "").strip()
+            if prev_cid and str((prev_mem or {}).get("provider") or "").strip() == "antigravity-conv":
+                await asyncio.to_thread(antigravity_conv.archive_specialist_conversations, [prev_cid])
+        else:
+            member_rec = await asyncio.to_thread(
+                _swarm_mgr.board_service.upsert_member,
+                clean_name,
+                role=prev_role,
+                runtime=prev_runtime,
+                state=eff_state_raw,
+                killed=False,
+                swarm_id=sid,
+            )
         return _json_str({
             "swarm_id": sid,
             "open_board": _OPEN_BOARD_LINK,
@@ -698,7 +873,62 @@ async def swarm_manage(
         )
         return _json_str({"swarm_id": sid, "open_board": _OPEN_BOARD_LINK, **res})
 
+    if act == "close":
+        active_workers_to_stop: list[str] = []
+        with rt._state_rlock:
+            for t in rt._tasks.values():
+                st = str(((t.get("status") or {}).get("state")) or "")
+                if st in models.ACTIVE_STATES:
+                    wcfg = (t.get("metadata") or {}).get("workerConfig") or {}
+                    wn = str(wcfg.get("worker_name") or "").strip()
+                    if wn and wn not in active_workers_to_stop:
+                        active_workers_to_stop.append(wn)
+        for wn in active_workers_to_stop:
+            try:
+                await rt.run_on_loop(rt.kill_worker, wn, reason="Swarm closed.")
+            except Exception:
+                pass
+
+        router = _swarm_mgr.mention_router
+        for dkey in [k for k in list(router._debounce_tasks.keys()) if k[0] == sid]:
+            dtask = router._debounce_tasks.pop(dkey, None)
+            router._debounce_buffers.pop(dkey, None)
+            if dtask is not None and not dtask.done():
+                try:
+                    tloop = dtask.get_loop()
+                    cur_loop = asyncio.get_running_loop()
+                    if tloop is cur_loop:
+                        dtask.cancel()
+                    elif not tloop.is_closed() and tloop.is_running():
+                        tloop.call_soon_threadsafe(dtask.cancel)
+                except Exception:
+                    pass
+        with router._pending_swarms_lock:
+            router._swarms_with_pending.discard(sid)
+        with _swarm_mgr._lock:
+            _swarm_mgr._wake_history.pop(sid, None)
+
+        board_before_close = await asyncio.to_thread(_swarm_mgr.board_service.read_board, sid)
+        spec_cids_close = [
+            str(m.get("conversationId") or "").strip()
+            for m in ((board_before_close.get("members") or {}).values() if isinstance(board_before_close.get("members"), dict) else ())
+            if isinstance(m, dict) and str(m.get("provider") or "").strip() == "antigravity-conv" and str(m.get("conversationId") or "").strip()
+        ]
+        if spec_cids_close:
+            await asyncio.to_thread(antigravity_conv.archive_specialist_conversations, spec_cids_close)
+        close_res = await asyncio.to_thread(_swarm_mgr.board_service.close_swarm, swarm_id=sid)
+        return _json_str({
+            "swarm_id": sid,
+            "closed": True,
+            "archived": True,
+            "open_board": _OPEN_BOARD_LINK,
+            "members_closed": close_res.get("membersClosed") or [],
+            "dropped_deliveries": close_res.get("droppedDeliveries", 0),
+            "meta": close_res.get("meta") or {},
+        })
+
     if act == "status":
+        await asyncio.to_thread(_swarm_mgr.reconcile_antigravity_subagents, sid)
         board_status = await asyncio.to_thread(_swarm_mgr.board_service.get_status, swarm_id=sid)
         tasks_res = await rt.run_on_loop(rt.list_tasks, page_size=50, include_live=True)
         meta = await asyncio.to_thread(_swarm_mgr.store.read_meta, sid) or models.default_swarm_meta(sid)
@@ -758,7 +988,7 @@ async def swarm_worker(
     allow_ide_only_role: bool = False,
     ctx: Context | None = None,
 ) -> str:
-    """Manage Tier-2 Hermes A2A workers (`spawn|resume|switch_model|status|diff|kill`)."""
+    """(/hermes-swarm or active swarm_id only) Manage Tier-2 Hermes A2A workers (`spawn|resume|switch_model|status|diff|kill`)."""
     act = str(action or "status").strip().lower()
     resolved_ws, _ = await _resolve_active_workdir(workdir or workspace, ctx)
     sid, rt = await _resolve_mcp_swarm(
@@ -783,6 +1013,14 @@ async def swarm_worker(
         )
         if not allowed:
             raise ValueError(policy_msg or f"Role {role!r} is restricted to IDE subagents under role_policy.")
+        effective_role = role_policy_mod.resolve_effective_worker_role(
+            role,
+            allow_ide_only_role=bool(allow_ide_only_role),
+        )
+        eff_role_prompt = role_prompt
+        if effective_role != str(role or "").strip().lower() and allow_ide_only_role:
+            role_note = f"Requested specialist override role: {str(role).strip()}."
+            eff_role_prompt = f"{role_note}\n{role_prompt}" if role_prompt else role_note
         eff_defaults = role_policy_mod.apply_worker_defaults(
             policy,
             model=model,
@@ -795,7 +1033,7 @@ async def swarm_worker(
             rt.spawn_workers,
             name=name.strip(),
             prompt=prompt.strip(),
-            role=role,
+            role=effective_role,
             tasks=tasks,
             n=n,
             fork_from=fork,
@@ -811,7 +1049,7 @@ async def swarm_worker(
             skills=skills,
             max_turns=max_turns,
             run_budget_seconds=run_budget_seconds,
-            role_prompt=role_prompt,
+            role_prompt=eff_role_prompt,
             return_immediately=bool(return_immediately),
             wait_seconds=wait_seconds,
         )
@@ -898,6 +1136,7 @@ async def swarm_worker(
 async def swarm_board_post(
     sender: str,
     summary: str,
+    sender_role: str | None = None,
     kind: str = "post",
     channel: str = "main",
     to: list[str] | None = None,
@@ -912,9 +1151,26 @@ async def swarm_board_post(
 ) -> str:
     """Post a message to the Swarm Board with automatic `@peer`, `@#channel`, and `@all` wakeups."""
     sid, _ = await _resolve_mcp_swarm(swarm_id=swarm_id, conversation_id=conversation_id, workspace=workspace, ctx=ctx)
+    eff_cid = str(conversation_id or _get_session_val(ctx, "conversation_id") or "").strip() or None
+    await asyncio.to_thread(_lazy_bind_board_actor_sync, sid, sender, role=sender_role, conversation_id=eff_cid)
+    # Reconcile if any targeted @mention is missing or unbound so relay/deliveries resolve cleanly.
+    cand_targets = {str(t).strip().lstrip("@").lower() for t in (to or []) if str(t).strip()}
+    cand_targets.update(m.lower() for m in re.findall(r"@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})", f"{summary}\n{details}"))
+    cand_targets.discard("all")
+    cand_targets.discard("coordinator")
+    if cand_targets:
+        board_now = await asyncio.to_thread(_swarm_mgr.board_service.read_board, sid)
+        m_now = board_now.get("members") if isinstance(board_now.get("members"), dict) else {}
+        if any(
+            (bm := board_mod.find_member_ci(m_now, tgt)[1]) is None
+            or (str(bm.get("runtime") or "").lower() == "antigravity" and not bm.get("conversationId"))
+            for tgt in cand_targets
+        ):
+            await asyncio.to_thread(_swarm_mgr.reconcile_antigravity_subagents, sid)
     msg = await asyncio.to_thread(
         _swarm_mgr.board_service.post_message,
         sender=sender,
+        sender_role=sender_role,
         summary=summary,
         msg_type=kind,
         channel=channel,
@@ -956,6 +1212,11 @@ async def swarm_board_read(
 ) -> str:
     """Read Swarm Board messages (`since`, `seqs`, `status`, `channel`, `mention`) or manage scope locks (`claim|release|list`)."""
     sid, _ = await _resolve_mcp_swarm(swarm_id=swarm_id, conversation_id=conversation_id, workspace=workspace, ctx=ctx)
+    eff_cid = str(conversation_id or _get_session_val(ctx, "conversation_id") or "").strip() or None
+    if agent:
+        await asyncio.to_thread(_lazy_bind_board_actor_sync, sid, agent, conversation_id=eff_cid)
+    if status:
+        await asyncio.to_thread(_swarm_mgr.reconcile_antigravity_subagents, sid)
     if scope_action:
         sa = str(scope_action).strip().lower()
         if sa == "claim":
@@ -974,7 +1235,7 @@ async def swarm_board_read(
             res = await asyncio.to_thread(
                 _swarm_mgr.board_service.release_scope,
                 scope=scope,
-                holder=holder,
+                holder=holder or models.Role.COORDINATOR.value,
                 swarm_id=sid,
             )
             return _json_str(res)
@@ -983,14 +1244,12 @@ async def swarm_board_read(
             return _json_str(claims)
         raise ValueError(f"Unsupported scope_action: {scope_action!r}")
 
-    if mark_read_by is None:
-        effective_mark_read_by: str | None = (
-            None
-            if status
-            else (str(agent).strip() if agent and str(agent).strip() else models.Role.COORDINATOR.value)
-        )
+    if mark_read_by is not None:
+        effective_mark_read_by: str | None = str(mark_read_by).strip() or None
+    elif not status and agent and str(agent).strip():
+        effective_mark_read_by = str(agent).strip()
     else:
-        effective_mark_read_by = mark_read_by.strip() or None
+        effective_mark_read_by = None
 
     res = await asyncio.to_thread(
         _swarm_mgr.board_service.read_messages,
@@ -1026,6 +1285,9 @@ async def swarm_wait(
 ) -> str:
     """Block zero-cost until new matching Swarm Board activity arrives after `since` (capped at 150s)."""
     sid, _ = await _resolve_mcp_swarm(swarm_id=swarm_id, conversation_id=conversation_id, workspace=workspace, ctx=ctx)
+    eff_cid = str(conversation_id or _get_session_val(ctx, "conversation_id") or "").strip() or None
+    if target:
+        await asyncio.to_thread(_lazy_bind_board_actor_sync, sid, target, conversation_id=eff_cid)
     try:
         raw_t = float(timeout_seconds)
     except (TypeError, ValueError):
@@ -1061,19 +1323,30 @@ def main() -> None:
             os.environ["HERMES_A2A_SWARM_ID"] = clean_swarm
 
     if args.http:
+        import secrets
         import uvicorn
 
-        token = os.environ.get("HERMES_A2A_HTTP_TOKEN") or None
-        if args.host not in ("127.0.0.1", "localhost", "::1") and not token:
+        env_tok = (os.environ.get("HERMES_A2A_HTTP_TOKEN") or "").strip()
+        if args.host not in ("127.0.0.1", "localhost", "::1") and not env_tok:
             raise ValueError("Refusing non-loopback bind without HERMES_A2A_HTTP_TOKEN set.")
+        token = env_tok or secrets.token_urlsafe(32)
+        tok_file = _swarm_mgr.store.state_dir / "internal_token"
+        if not env_tok:
+            store.write_secret_file_atomic(tok_file, token)
+            with _swarm_mgr._lock:
+                _swarm_mgr._internal_token = token
+                _swarm_mgr._internal_token_file = tok_file
 
         client_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else ("::1" if args.host in ("::", "[::]") else args.host)
         host_fmt = f"[{client_host}]" if ":" in client_host and not client_host.startswith("[") else client_host
         url = f"http://{host_fmt}:{args.port}"
         os.environ["HERMES_A2A_HTTP_URL"] = url
         _swarm_mgr.set_http_url(url)
-        _swarm_mgr.get_internal_token()
-        store.register_server_instance(http_url=url, swarm_id=_session_swarm_id or "default")
+        store.register_server_instance(
+            http_url=url,
+            swarm_id=_session_swarm_id or "default",
+            token_file=tok_file if tok_file.is_file() else None,
+        )
         try:
             app = http_server.create_a2a_app(_swarm_mgr, http_url=url, bearer_token=token)
             uvicorn.run(app, host=args.host, port=args.port, log_level="info")

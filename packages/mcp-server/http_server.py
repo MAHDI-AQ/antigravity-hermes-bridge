@@ -1,4 +1,4 @@
-"""A2A v1.0 HTTP/JSON-RPC/SSE server, read-only Swarm observer endpoints, and loopback CLI post hook."""
+"""Read-only Swarm observer HTTP/SSE server and loopback internal board API."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import atexit
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import hmac
@@ -15,6 +16,7 @@ import os
 from pathlib import Path
 import random
 import re
+import secrets
 import socket
 import sys
 import threading
@@ -29,13 +31,37 @@ from starlette.routing import Route
 import uvicorn
 
 import board as board_mod
-import catalog as catalog_mod
 import models
 import runtime as runtime_mod
 import store
 
 _BASE_DIR = Path(__file__).resolve().parent
 _BOARD_UI_DIR = _BASE_DIR / "board_ui"
+_SIDECAR_UI_DIR = _BASE_DIR.parent / "antigravity-plugin" / "sidecars" / "swarm_board" / "ui"
+
+
+def _resolve_board_ui_dir() -> Path:
+    """Resolve static observer UI directory (bundled sidecar `ui/` first, legacy `board_ui/` fallback)."""
+    for cand in (_SIDECAR_UI_DIR, _BOARD_UI_DIR):
+        if cand.is_dir():
+            return cand
+    return _SIDECAR_UI_DIR
+
+
+def _parse_include_raw(qp: Any) -> bool:
+    """Parse `compact=1` / `omitRaw=1` / `include_raw=0` flags cleanly."""
+    compact_q = str(qp.get("compact") or "").strip().lower() in ("1", "true", "yes")
+    omit_raw_q = qp.get("omitRaw")
+    if omit_raw_q is None:
+        omit_raw_q = qp.get("omit_raw")
+    omit_raw = str(omit_raw_q or "").strip().lower() in ("1", "true", "yes")
+    inc_raw_q = qp.get("include_raw")
+    if inc_raw_q is None:
+        inc_raw_q = qp.get("includeRaw")
+    if inc_raw_q is not None and str(inc_raw_q).strip() != "":
+        return str(inc_raw_q).strip().lower() not in ("0", "false", "no", "off")
+    return not (compact_q or omit_raw)
+
 
 _FRAME_CONTENT_TYPES = {
     ".png": "image/png",
@@ -53,21 +79,19 @@ _ASSET_CONTENT_TYPES = {
     ".svg": "image/svg+xml",
 }
 _MAX_FRAME_BYTES = 8 * 1024 * 1024
-_MAX_VIEW_BYTES = 64 * 1024
 _MAX_BODY_BYTES = 2 * 1024 * 1024
 _MAX_SSE_SUBSCRIBERS = 64
 STUCK_MS = 600_000
 STEP_ERROR_SETTLE_MS = 60_000
 QUOTA_RE = re.compile(r"RESOURCE_EXHAUSTED|quota|\b429\b|exhausted your capacity|rate.?limit", re.I)
 _ROLE_WORKER_RE = re.compile(r"^(?:narrator|monitor)(?:$|[-_0-9])", re.I)
-_FILE_CACHE_LOCK = threading.Lock()
-_FILE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], Any]] = OrderedDict()
-_VIEW_JSON_CACHE_LOCK = threading.Lock()
-_VIEW_JSON_CACHE: OrderedDict[str, tuple[dict[str, Any], int]] = OrderedDict()
+_LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\]|::1)(?::(\d{1,5}))?$", re.IGNORECASE)
+_LOOPBACK_ORIGIN_RE = re.compile(r"^http://(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$", re.IGNORECASE)
+
 _URL_HOSTS_CACHE_LOCK = threading.Lock()
 _URL_HOSTS_CACHE: dict[str, tuple[tuple[int, int, int], list[str]]] = {}
 _TASK_SESSION_META_LOCK = threading.Lock()
-_TASK_SESSION_META_CACHE: OrderedDict[tuple[str, str, str], tuple[str | None, str | None, float]] = OrderedDict()
+_TASK_SESSION_META_CACHE: OrderedDict[tuple[str, str, str], tuple[str | None, str | None, dict[str, Any], float]] = OrderedDict()
 _TASK_SESSION_META_CACHE_MAX = 512
 _TASK_SESSION_META_ACTIVE_TTL_S = 15.0
 _OBSERVER_ETAG_CACHE_LOCK = threading.Lock()
@@ -75,6 +99,16 @@ _OBSERVER_ETAG_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict
 _OBSERVER_ETAG_CACHE_MAX = 128
 _SSE_SUBSCRIBERS_LOCK = threading.Lock()
 _ACTIVE_SSE_QUEUES: set[asyncio.Queue[Any]] = set()
+
+
+@dataclass(frozen=True)
+class _InternalIdentity:
+    """Verified caller identity on `/internal/*` routes."""
+
+    is_scoped: bool = False
+    swarm_id: str = ""
+    member_name: str = ""
+    role: str = ""
 
 
 def _is_test_mode() -> bool:
@@ -155,23 +189,51 @@ def _iso_to_epoch_ms(raw: str | None) -> int:
         return int(time.time() * 1000)
 
 
-def _parse_host_header(host_header: str) -> str:
+def _is_valid_loopback_host_header(host_header: str) -> bool:
+    """Strict RFC 3986 loopback Host check: `^(?:127\\.0\\.0\\.1|localhost|\\[::1\\]|::1)(?::\\d{1,5})?$`."""
     raw = (host_header or "").strip()
-    if not raw:
-        return ""
-    if raw == "::1":
-        return "::1"
-    try:
-        hostname = urlparse(f"http://{raw}").hostname
-        return (hostname or "").lower()
-    except ValueError:
-        return "__invalid__"
+    m = _LOOPBACK_HOST_RE.match(raw)
+    if not m:
+        return False
+    port_str = m.group(1)
+    if port_str is not None:
+        port_num = int(port_str)
+        if port_num < 1 or port_num > 65535:
+            return False
+    return True
 
 
 def _check_host_header(request: Request, *, error_message: str = "Forbidden host") -> Response | None:
-    parsed_host = _parse_host_header(request.headers.get("host") or "")
-    if not parsed_host or parsed_host not in ("127.0.0.1", "localhost", "::1"):
+    if not _is_valid_loopback_host_header(request.headers.get("host") or ""):
         return JSONResponse({"error": error_message}, status_code=403)
+    return None
+
+
+def _check_csrf_headers(request: Request) -> Response | None:
+    """Enforce `Origin` and `Sec-Fetch-Site` CSRF guard against cross-origin browser requests."""
+    sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sfs and sfs not in ("same-origin", "none"):
+        return JSONResponse({"error": "Forbidden: cross-site request rejected"}, status_code=403)
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        m = _LOOPBACK_ORIGIN_RE.match(origin)
+        if not m:
+            return JSONResponse({"error": "Forbidden: cross-origin request rejected"}, status_code=403)
+        port_str = m.group(2)
+        if port_str is not None and not (1 <= int(port_str) <= 65535):
+            return JSONResponse({"error": "Forbidden: invalid Origin port"}, status_code=403)
+        req_host = (request.headers.get("host") or "").strip().lower()
+        origin_host = origin[len("http://"):].lower()
+        if req_host and origin_host != req_host:
+            return JSONResponse({"error": "Forbidden: Origin host mismatch"}, status_code=403)
+    return None
+
+
+def _check_json_content_type(request: Request) -> Response | None:
+    """Require `Content-Type: application/json` on mutating endpoints."""
+    ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        return JSONResponse({"error": "Content-Type must be application/json"}, status_code=415)
     return None
 
 
@@ -197,6 +259,15 @@ def _extract_supplied_token(request: Request) -> str:
     return ""
 
 
+def _read_token_file_plain(path: Path) -> str:
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    return ""
+
+
 def _collect_loopback_tokens(
     bearer_token: str | None,
     manager: runtime_mod.SwarmManager | None = None,
@@ -210,9 +281,7 @@ def _collect_loopback_tokens(
         if cand and cand not in accepted:
             accepted.append(cand)
     if manager is not None:
-        tok_file = manager.store.state_dir / "internal_token"
-        raw_tok, _ = _read_cached_text(tok_file)
-        file_tok = (raw_tok or "").strip()
+        file_tok = _read_token_file_plain(manager.store.state_dir / "internal_token")
         if file_tok and file_tok not in accepted:
             accepted.append(file_tok)
     return accepted
@@ -220,53 +289,69 @@ def _collect_loopback_tokens(
 
 def _check_auth(
     request: Request,
-    token: str | None,
+    token: str,
     manager: runtime_mod.SwarmManager | None = None,
 ) -> Response | None:
-    if not token:
-        return _check_host_header(request, error_message="Forbidden host without bearer token")
+    """Mandatory default-deny auth + RFC 3986 loopback Host + CSRF Origin/Sec-Fetch-Site guard."""
+    if (denied := _check_host_header(request)) is not None:
+        return denied
+    if (denied := _check_csrf_headers(request)) is not None:
+        return denied
     supplied = _extract_supplied_token(request)
-    if supplied and hmac.compare_digest(supplied, token):
+    if not supplied:
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    if token and hmac.compare_digest(supplied, token):
         return None
     if manager is not None and _is_loopback_request(request):
         accepted = _collect_loopback_tokens(token, manager)
-        if supplied and any(hmac.compare_digest(supplied, tok) for tok in accepted):
+        if any(hmac.compare_digest(supplied, tok) for tok in accepted):
             return None
     return JSONResponse({"error": "Unauthorized"}, status_code=401)
 
 
-def _check_loopback_internal_auth(request: Request, manager: runtime_mod.SwarmManager) -> Response | None:
-    client_host = request.client.host if request.client else ""
-    if not client_host or client_host not in _allowed_loopback_clients():
-        return JSONResponse({"error": "Forbidden: loopback required"}, status_code=403)
-    if (denied := _check_host_header(request)) is not None:
-        return denied
-
-    expected = manager.get_internal_token()
-    auth = request.headers.get("authorization") or ""
-    supplied = auth[7:].strip() if auth.startswith("Bearer ") else ""
-    if not supplied or not hmac.compare_digest(supplied, expected):
-        return JSONResponse({"error": "Unauthorized"}, status_code=401)
-    return None
-
-
-def _check_loopback_wake_auth(
+def _check_internal_auth(
     request: Request,
-    bearer_token: str | None,
-    manager: runtime_mod.SwarmManager | None = None,
-) -> Response | None:
+    manager: runtime_mod.SwarmManager,
+    bearer_token: str,
+) -> tuple[_InternalIdentity | None, Response | None]:
+    """Authenticate `/internal/*` via scoped capability token or global `internal_token`; enforce loopback, CSRF, JSON Content-Type, and 403 on killed."""
     client_host = request.client.host if request.client else ""
     if not client_host or client_host not in _allowed_loopback_clients():
-        return JSONResponse({"error": "Forbidden: loopback required"}, status_code=403)
+        return None, JSONResponse({"error": "Forbidden: loopback required"}, status_code=403)
     if (denied := _check_host_header(request)) is not None:
-        return denied
+        return None, denied
+    if (denied := _check_csrf_headers(request)) is not None:
+        return None, denied
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        if (denied := _check_json_content_type(request)) is not None:
+            return None, denied
+
+    supplied = _extract_supplied_token(request)
+    if not supplied:
+        return None, JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+    if supplied.startswith("cap_v1."):
+        keys = _collect_loopback_tokens(bearer_token, manager)
+        for skey in keys:
+            cap = manager.store.verify_capability_token(supplied, skey)
+            if cap is not None:
+                if cap.get("killed"):
+                    return None, JSONResponse(
+                        {"error": f"Member '{cap.get('member_name')}' is killed"},
+                        status_code=403,
+                    )
+                return _InternalIdentity(
+                    is_scoped=True,
+                    swarm_id=str(cap["swarm_id"]),
+                    member_name=str(cap["member_name"]),
+                    role=str(cap["role"]),
+                ), None
+        return None, JSONResponse({"error": "Unauthorized"}, status_code=401)
 
     accepted = _collect_loopback_tokens(bearer_token, manager)
-    if accepted:
-        supplied = _extract_supplied_token(request)
-        if not supplied or not any(hmac.compare_digest(supplied, tok) for tok in accepted):
-            return JSONResponse({"error": "Unauthorized"}, status_code=401)
-    return None
+    if not accepted or not any(hmac.compare_digest(supplied, tok) for tok in accepted):
+        return None, JSONResponse({"error": "Unauthorized"}, status_code=401)
+    return _InternalIdentity(is_scoped=False), None
 
 
 async def _read_bounded_body(
@@ -304,17 +389,6 @@ async def _read_json_body(request: Request) -> tuple[dict[str, Any] | None, Resp
     return raw, None
 
 
-def _extract_worker_config(params: dict[str, Any]) -> models.WorkerConfig:
-    meta = params.get("metadata")
-    if not isinstance(meta, dict):
-        msg = params.get("message")
-        meta = msg.get("metadata") if isinstance(msg, dict) else None
-    if isinstance(meta, dict):
-        hermes_meta = meta.get("hermes") if isinstance(meta.get("hermes"), dict) else meta
-        return models.WorkerConfig.from_dict(hermes_meta)
-    return models.WorkerConfig()
-
-
 def _extract_scope_hints(
     request: Request,
     body: dict[str, Any] | None = None,
@@ -349,149 +423,6 @@ def _extract_scope_hints(
         str(conv_hint).strip() if conv_hint is not None and str(conv_hint).strip() else None,
         str(ws_hint).strip() if ws_hint is not None and str(ws_hint).strip() else None,
     )
-
-
-def _allowed_app_data_brain_roots() -> list[Path]:
-    roots: list[Path] = []
-    app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
-    if app_data:
-        app_brain = Path(store.normalize_local_path(app_data)) / "brain"
-        if app_brain.is_dir():
-            roots.append(app_brain)
-    data_dir = os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR", "").strip()
-    if data_dir:
-        cur = Path(store.normalize_local_path(data_dir))
-        for parent in [cur, *cur.parents]:
-            if parent.name == "sidecar_data":
-                brain = parent.parent / "brain"
-                if brain.is_dir() and brain not in roots:
-                    roots.append(brain)
-                break
-    if not roots:
-        gemini_root = Path.home() / ".gemini"
-        if gemini_root.is_dir():
-            try:
-                for child in sorted(gemini_root.iterdir()):
-                    brain = child / "brain"
-                    if brain.is_dir():
-                        roots.append(brain)
-            except OSError:
-                pass
-    return roots
-
-
-def _narrator_view_candidate_dirs(narrator_conv_id: str | None) -> tuple[Path, ...]:
-    clean_cid = str(narrator_conv_id or "").strip()
-    if not clean_cid or clean_cid == "." or "/" in clean_cid or "\\" in clean_cid or ".." in clean_cid:
-        return ()
-    dirs: list[Path] = []
-    seen: set[str] = set()
-    for root in _allowed_app_data_brain_roots():
-        fb_dir = root / clean_cid / "swarm_view"
-        if not store.is_path_within(fb_dir, [root]):
-            continue
-        key = os.path.normcase(str(fb_dir))
-        if key not in seen:
-            seen.add(key)
-            dirs.append(fb_dir)
-    return tuple(dirs)
-
-
-def _read_cached_text(path: Path) -> tuple[str | None, os.stat_result | None]:
-    try:
-        st = path.stat()
-    except OSError:
-        return None, None
-    sig = (st.st_mtime_ns, st.st_size, int(getattr(st, "st_ino", 0)))
-    key = str(path)
-    with _FILE_CACHE_LOCK:
-        cached = _FILE_CACHE.get(key)
-        if cached and cached[0] == sig:
-            _FILE_CACHE.move_to_end(key)
-            return cached[1], st
-    try:
-        txt = path.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
-        return None, st
-    with _FILE_CACHE_LOCK:
-        _FILE_CACHE[key] = (sig, txt)
-        _FILE_CACHE.move_to_end(key)
-        while len(_FILE_CACHE) > 256:
-            _FILE_CACHE.popitem(last=False)
-    return txt, st
-
-
-def _read_narrator_view(swarm_dir: Path, narrator_conv_id: str | None = None) -> dict[str, Any]:
-    view_dir = swarm_dir
-    source = "swarm"
-    vjson = view_dir / "view.json"
-    vhtml = view_dir / "view.html"
-    if not vjson.is_file() and not vhtml.is_file() and narrator_conv_id:
-        for fb_dir in _narrator_view_candidate_dirs(narrator_conv_id):
-            if (fb_dir / "view.json").is_file() or (fb_dir / "view.html").is_file():
-                view_dir = fb_dir
-                source = "brain"
-                vjson = view_dir / "view.json"
-                vhtml = view_dir / "view.html"
-                break
-
-    cache_key = str(swarm_dir)
-    out: dict[str, Any] = {
-        "exists": False,
-        "dir": str(view_dir),
-        "source": source,
-        "json": None,
-        "jsonMtime": 0,
-        "jsonError": "",
-        "html": None,
-        "htmlKey": "",
-        "htmlMtime": 0,
-        "htmlError": "",
-    }
-    if vjson.is_file():
-        out["exists"] = True
-        try:
-            st = vjson.stat()
-            out["jsonMtime"] = int(st.st_mtime * 1000)
-            if st.st_size > _MAX_VIEW_BYTES:
-                out["jsonError"] = "too_large"
-            else:
-                raw_txt, _ = _read_cached_text(vjson)
-                parsed = json.loads(raw_txt or "")
-                if isinstance(parsed, dict):
-                    out["json"] = parsed
-                    with _VIEW_JSON_CACHE_LOCK:
-                        _VIEW_JSON_CACHE[cache_key] = (parsed, out["jsonMtime"])
-                        _VIEW_JSON_CACHE.move_to_end(cache_key)
-                        while len(_VIEW_JSON_CACHE) > 128:
-                            _VIEW_JSON_CACHE.popitem(last=False)
-                else:
-                    out["jsonError"] = "invalid"
-        except Exception:
-            out["jsonError"] = "invalid"
-        if out["json"] is None:
-            with _VIEW_JSON_CACHE_LOCK:
-                _VIEW_JSON_CACHE.pop(cache_key, None)
-    else:
-        with _VIEW_JSON_CACHE_LOCK:
-            _VIEW_JSON_CACHE.pop(cache_key, None)
-    if vhtml.is_file():
-        out["exists"] = True
-        try:
-            st_h = vhtml.stat()
-            out["htmlMtime"] = int(st_h.st_mtime * 1000)
-            if st_h.st_size > _MAX_VIEW_BYTES:
-                out["htmlError"] = "too_large"
-            else:
-                html_txt, _ = _read_cached_text(vhtml)
-                if not (html_txt or "").strip():
-                    out["htmlError"] = "empty"
-                else:
-                    out["html"] = html_txt
-                    out["htmlKey"] = f"{view_dir}|{st_h.st_mtime_ns}:{st_h.st_size}:{int(getattr(st_h, 'st_ino', 0))}"
-        except Exception:
-            out["htmlError"] = "invalid"
-    return out
 
 
 _VALID_PLAN_STATES = frozenset({"queued", "active", "blocked", "review", "done", "failed"})
@@ -568,6 +499,7 @@ def _normalize_plan_for_snapshot(
     latest_task_by_worker: dict[str, dict[str, Any]],
     last_post_by: dict[str, dict[str, Any]],
     messages_out: list[dict[str, Any]],
+    is_closed: bool = False,
 ) -> dict[str, Any] | None:
     if not isinstance(raw_plan, dict):
         return None
@@ -595,7 +527,7 @@ def _normalize_plan_for_snapshot(
         for m in members_out
         if m.get("role") != models.Role.COORDINATOR.value
     )
-    swarm_closed = (
+    swarm_closed = bool(is_closed) or (
         not has_working_worker
         and last_non_ctrl is not None
         and str(last_non_ctrl.get("senderRole") or "").lower() == models.Role.COORDINATOR.value
@@ -770,8 +702,14 @@ def _task_to_summary_row(
                     if isinstance(part, dict) and isinstance(part.get("data"), dict):
                         eff_model = eff_model or part["data"].get("model")
                         eff_provider = eff_provider or part["data"].get("provider")
+    raw_stored_tokens = meta.get("tokens") if isinstance(meta.get("tokens"), dict) else {}
+    need_db_tokens = (
+        int(raw_stored_tokens.get("cachedInput") or raw_stored_tokens.get("cacheRead") or 0) == 0
+        or int(raw_stored_tokens.get("total") or 0) == 0
+    )
     hermes_sid = act.get("hermesSessionId") or member_rec.get("sessionId")
-    if (not eff_model or not eff_provider) and hermes_sid:
+    db_tokens_hit: dict[str, Any] = {}
+    if (not eff_model or not eff_provider or need_db_tokens) and hermes_sid:
         task_id_str = str(task.get("id") or "")
         sid_str = str(hermes_sid)
         memo_key = (str(store.default_hermes_home()), task_id_str, sid_str)
@@ -781,14 +719,14 @@ def _task_to_summary_row(
         cache_hit = False
         with _TASK_SESSION_META_LOCK:
             cached_meta = _TASK_SESSION_META_CACHE.get(memo_key)
-            if cached_meta is not None and now_m < cached_meta[2]:
+            if cached_meta is not None and now_m < cached_meta[3]:
                 _TASK_SESSION_META_CACHE.move_to_end(memo_key)
-                db_model_hit, db_prov_hit, cached_exp_m = cached_meta
+                db_model_hit, db_prov_hit, db_tokens_hit, cached_exp_m = cached_meta
                 if expiry_out is not None and math.isfinite(cached_exp_m):
                     expiry_out.append(cached_exp_m)
                 cache_hit = True
         if not cache_hit:
-            _, _, db_extra = runtime_mod._query_hermes_session_stats(
+            db_toks, _, db_extra = runtime_mod._query_hermes_session_stats(
                 sid_str,
                 model=eff_model,
                 provider=eff_provider,
@@ -796,15 +734,16 @@ def _task_to_summary_row(
             )
             db_model_hit = db_extra.get("model")
             db_prov_hit = db_extra.get("billingProvider")
+            db_tokens_hit = dict(db_toks or {})
             is_terminal_task = st in models.TERMINAL_STATES
-            if is_terminal_task or (db_model_hit and db_prov_hit):
+            if is_terminal_task or (db_model_hit and db_prov_hit and int(db_tokens_hit.get("total") or 0) > 0):
                 expires_m = float("inf")
             else:
                 expires_m = now_m + _TASK_SESSION_META_ACTIVE_TTL_S
                 if expiry_out is not None:
                     expiry_out.append(expires_m)
             with _TASK_SESSION_META_LOCK:
-                _TASK_SESSION_META_CACHE[memo_key] = (db_model_hit, db_prov_hit, expires_m)
+                _TASK_SESSION_META_CACHE[memo_key] = (db_model_hit, db_prov_hit, dict(db_tokens_hit), expires_m)
                 _TASK_SESSION_META_CACHE.move_to_end(memo_key)
                 while len(_TASK_SESSION_META_CACHE) > _TASK_SESSION_META_CACHE_MAX:
                     _TASK_SESSION_META_CACHE.popitem(last=False)
@@ -812,7 +751,24 @@ def _task_to_summary_row(
         eff_provider = eff_provider or db_prov_hit
 
     ctx_limit = runtime_mod._resolve_context_limit(eff_model, eff_provider, wcfg.get("base_url"))
-    tokens = runtime_mod._normalize_tokens_dict(meta.get("tokens"), context_limit=ctx_limit)
+    stored_norm = runtime_mod._normalize_tokens_dict(raw_stored_tokens, context_limit=ctx_limit)
+    if db_tokens_hit:
+        db_norm = runtime_mod._normalize_tokens_dict(db_tokens_hit, context_limit=ctx_limit)
+        eff_limit = max(ctx_limit, int(stored_norm.get("contextLimit") or 0), int(db_norm.get("contextLimit") or 0))
+        tokens = runtime_mod._normalize_tokens_dict(
+            {
+                "pureInput": max(int(stored_norm.get("pureInput") or 0), int(db_norm.get("pureInput") or 0)),
+                "cachedInput": max(int(stored_norm.get("cachedInput") or 0), int(db_norm.get("cachedInput") or 0)),
+                "cacheWrite": max(int(stored_norm.get("cacheWrite") or 0), int(db_norm.get("cacheWrite") or 0)),
+                "output": max(int(stored_norm.get("output") or 0), int(db_norm.get("output") or 0)),
+                "reasoning": max(int(stored_norm.get("reasoning") or 0), int(db_norm.get("reasoning") or 0)),
+                "contextUsed": max(int(stored_norm.get("contextUsed") or 0), int(db_norm.get("contextUsed") or 0)),
+                "contextLimit": eff_limit,
+            },
+            context_limit=eff_limit,
+        )
+    else:
+        tokens = stored_norm
     tps = float(act.get("tps") if act.get("tps") is not None else runtime_mod._compute_tps(tokens["output"], tps_ms))
     if tps <= 0.0 and tokens["output"] > 0 and tps_ms > 0:
         tps = runtime_mod._compute_tps(tokens["output"], tps_ms)
@@ -882,8 +838,51 @@ def _extract_token_economy(tok: dict[str, Any]) -> tuple[int, int, int, int, int
     return pure_in, cached_in, cache_write, out_tok, tot_proc, ctx_pct
 
 
-def compute_swarm_telemetry(members_out: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute swarm-wide live telemetry rollup across Tier-2 workers and non-overlapping Tier-3 subagents."""
+def _aggregate_tasks_tokens(rows: list[dict[str, Any]], *, context_limit: int = 0) -> dict[str, Any]:
+    """Aggregate monotonic cumulative tokens across a worker's task rows, deduping shared Hermes sessions by max."""
+    if not rows:
+        return runtime_mod._normalize_tokens_dict({}, context_limit=context_limit)
+    grouped: dict[str, dict[str, int]] = {}
+    eff_limit = max(0, int(context_limit or 0))
+    latest_ctx_used = 0
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        tok = row.get("tokens") if isinstance(row.get("tokens"), dict) else {}
+        pure_in, cached_in, cw_in, out_tok, _, _ = _extract_token_economy(tok)
+        reas = int(tok.get("reasoning") or 0)
+        eff_limit = max(eff_limit, int(tok.get("contextLimit") or 0))
+        if idx == 0:
+            latest_ctx_used = max(0, int(tok.get("contextUsed") or 0))
+        hsid = str(row.get("hermesSessionId") or "").strip()
+        tid = str(row.get("taskId") or idx)
+        gkey = f"hsid:{hsid}" if hsid else f"task:{tid}"
+        cur = grouped.setdefault(gkey, {"pure": 0, "cached": 0, "cw": 0, "out": 0, "reas": 0})
+        cur["pure"] = max(cur["pure"], pure_in)
+        cur["cached"] = max(cur["cached"], cached_in)
+        cur["cw"] = max(cur["cw"], cw_in)
+        cur["out"] = max(cur["out"], out_tok)
+        cur["reas"] = max(cur["reas"], reas)
+    return runtime_mod._normalize_tokens_dict(
+        {
+            "pureInput": sum(g["pure"] for g in grouped.values()),
+            "cachedInput": sum(g["cached"] for g in grouped.values()),
+            "cacheWrite": sum(g["cw"] for g in grouped.values()),
+            "output": sum(g["out"] for g in grouped.values()),
+            "reasoning": sum(g["reas"] for g in grouped.values()),
+            "contextUsed": latest_ctx_used,
+            "contextLimit": eff_limit,
+        },
+        context_limit=eff_limit,
+    )
+
+
+def compute_swarm_telemetry(
+    members_out: list[dict[str, Any]],
+    *,
+    task_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute swarm-wide live telemetry rollup across Tier-2 workers, orphan tasks, and Tier-3 subagents."""
     active_workers = 0
     waiting_workers = 0
     killed_workers = 0
@@ -902,10 +901,14 @@ def compute_swarm_telemetry(members_out: list[dict[str, Any]]) -> dict[str, Any]
     has_cost = False
     compaction_warning_count = 0
     seen_sub_ids: set[str] = set()
+    seen_worker_names_low: set[str] = set()
 
     for m in members_out:
         if not isinstance(m, dict):
             continue
+        m_name_low = str(m.get("name") or "").strip().lower()
+        if m_name_low:
+            seen_worker_names_low.add(m_name_low)
         role = str(m.get("role") or "").strip().lower()
         subs = m.get("subagents") if isinstance(m.get("subagents"), list) else []
         subagent_count += len(subs)
@@ -964,6 +967,37 @@ def compute_swarm_telemetry(members_out: list[dict[str, Any]]) -> dict[str, Any]
         else:
             waiting_workers += 1
 
+    if task_rows:
+        orphan_by_worker: dict[str, list[dict[str, Any]]] = {}
+        for row in task_rows:
+            if not isinstance(row, dict):
+                continue
+            wn = str(row.get("workerName") or "").strip().lower()
+            if not wn or wn in seen_worker_names_low:
+                continue
+            orphan_by_worker.setdefault(wn, []).append(row)
+        for orows in orphan_by_worker.values():
+            otok = _aggregate_tasks_tokens(orows)
+            o_pure, o_cached, o_cw, o_out, o_tot, _ = _extract_token_economy(otok)
+            pure_input_tokens += o_pure
+            cached_input_tokens += o_cached
+            cache_write_tokens += o_cw
+            output_tokens += o_out
+            total_tokens += o_tot
+            total_steps += sum(int(r.get("steps") or 0) for r in orows)
+            total_tool_calls += sum(int(r.get("toolCalls") or 0) for r in orows)
+            for r in orows:
+                if r.get("costUsd") is not None:
+                    has_cost = True
+                    cost_sum += float(r["costUsd"])
+                r_out = int((r.get("tokens") or {}).get("output") or 0)
+                r_el = int(r.get("llmActiveMs") or 0)
+                if r_el < 250:
+                    r_el = int(r.get("elapsedMs") or 0)
+                if r_out > 0 and r_el > 0:
+                    total_output_for_tps += r_out
+                    total_elapsed_ms_for_tps += r_el
+
     new_tokens = pure_input_tokens + output_tokens
     total_input_for_cache = pure_input_tokens + cached_input_tokens
     cache_hit_rate = round(cached_input_tokens / total_input_for_cache, 4) if total_input_for_cache > 0 else 0.0
@@ -1020,17 +1054,19 @@ def _pick_narrator(members_out: list[dict[str, Any]]) -> dict[str, Any] | None:
     return candidates[0]
 
 
-def _compute_observer_base_sig(
-    paths: store.SwarmPaths,
+def _compute_observer_rev_sig(
+    manager: runtime_mod.SwarmManager,
+    sid: str,
     runtime: runtime_mod.SwarmRuntime,
+    *,
+    ag_transcript_paths: tuple[Path, ...] = (),
 ) -> tuple[Any, ...]:
-    """Capture base stat + env + runtime fingerprint before/after snapshot reads (C1 anti-TOCTOU)."""
+    """O(1) SQLite DB revision + runtime fingerprint signature for exact ETag short-circuiting."""
+    rev, lifecycle, updated_at = manager.store.get_revision(sid)
     return (
-        _stat_sig_triple(paths.meta_file),
-        _stat_sig_triple(paths.board_file),
-        _stat_sig_triple(paths.board_file.with_name("board_archive.jsonl")),
-        _stat_sig_triple(paths.swarm_dir / "view.json"),
-        _stat_sig_triple(paths.swarm_dir / "view.html"),
+        rev,
+        lifecycle,
+        updated_at,
         _url_hosts_sig(),
         (
             _env_flag("SWARM_OVERVIEW", True),
@@ -1040,52 +1076,6 @@ def _compute_observer_base_sig(
             (os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR") or "").strip(),
         ),
         runtime.get_observer_state_fingerprint(),
-    )
-
-
-def _compute_view_extras_sig(
-    swarm_dir: Path,
-    *,
-    view_dir: Path | None = None,
-    view_candidate_dirs: tuple[Path, ...] = (),
-) -> tuple[Any, ...]:
-    extra_dirs: list[Path] = []
-    seen: set[str] = {os.path.normcase(str(swarm_dir))}
-    for cand in (*view_candidate_dirs, view_dir):
-        if cand is None:
-            continue
-        ckey = os.path.normcase(str(cand))
-        if ckey not in seen:
-            seen.add(ckey)
-            extra_dirs.append(cand)
-    extra_dirs.sort(key=lambda d: os.path.normcase(str(d)))
-    return tuple(
-        (
-            str(d),
-            _stat_sig_triple(d),
-            _stat_sig_triple(d / "view.json"),
-            _stat_sig_triple(d / "view.html"),
-        )
-        for d in extra_dirs
-    )
-
-
-def _compute_observer_light_sig(
-    paths: store.SwarmPaths,
-    runtime: runtime_mod.SwarmRuntime,
-    *,
-    view_dir: Path | None = None,
-    view_candidate_dirs: tuple[Path, ...] = (),
-    ag_transcript_paths: tuple[Path, ...] = (),
-) -> tuple[Any, ...]:
-    """Build a cheap stat + runtime-fingerprint signature to short-circuit unchanged observer ETag polls."""
-    return (
-        _compute_observer_base_sig(paths, runtime),
-        _compute_view_extras_sig(
-            paths.swarm_dir,
-            view_dir=view_dir,
-            view_candidate_dirs=view_candidate_dirs,
-        ),
         tuple((str(p), _stat_sig_triple(p)) for p in ag_transcript_paths),
     )
 
@@ -1098,7 +1088,7 @@ def try_fast_unchanged_snapshot(
     known_etag: str = "",
     include_raw: bool = True,
 ) -> dict[str, Any] | None:
-    """Short-circuit ETag-matching observer polls without parsing board.json, deep-copying tasks, or building raw_blob."""
+    """O(1) DB-revision ETag fast path without building full snapshot or JSON raw blobs."""
     known_clean = str(known_etag or "").strip().strip('"')
     if not known_clean or "|" not in known_clean:
         return None
@@ -1120,7 +1110,6 @@ def try_fast_unchanged_snapshot(
     if time.monotonic() >= float(cached.get("nextExpiryMono") or 0.0):
         return None
 
-    # If any Antigravity member existed without a transcript file, check whether one just appeared.
     for lookup_cids, lookup_prim in cached.get("agMissingLookups") or ():
         _, newly_found = runtime_mod._resolve_antigravity_transcript_file(
             list(lookup_cids),
@@ -1130,11 +1119,10 @@ def try_fast_unchanged_snapshot(
             return None
 
     runtime = manager.get_runtime(sid)
-    cur_sig = _compute_observer_light_sig(
-        paths,
+    cur_sig = _compute_observer_rev_sig(
+        manager,
+        sid,
         runtime,
-        view_dir=cached.get("viewDir"),
-        view_candidate_dirs=tuple(cached.get("viewCandidateDirs") or ()),
         ag_transcript_paths=tuple(cached.get("agTranscriptPaths") or ()),
     )
     if cur_sig != cached.get("sig"):
@@ -1169,11 +1157,17 @@ def build_observer_snapshot(
     known_etag: str = "",
     include_raw: bool = True,
 ) -> dict[str, Any]:
-    """Build a read-only v2 observer snapshot aligned with `board_ui` and `wakeup_bridge.mjs`."""
+    """Build a read-only v2 observer snapshot backed by SQLite WAL with O(1) revision ETag."""
     sid = store.sanitize_swarm_id(swarm_id) or "default"
     paths = manager.store.paths(sid)
     runtime = manager.get_runtime(sid)
-    base_sig_before = _compute_observer_base_sig(paths, runtime)
+    rev_before, life_before, _ = manager.store.get_revision(sid)
+    if str(life_before or "active") == "active":
+        try:
+            manager.reconcile_antigravity_subagents(sid)
+        except Exception:
+            pass
+    rt_fp_before = runtime.get_observer_state_fingerprint()
     meta = manager.store.read_meta(sid) or models.default_swarm_meta(sid)
     board = manager.board_service.read_board(sid)
     raw_tasks = runtime.get_task_snapshots()
@@ -1182,10 +1176,13 @@ def build_observer_snapshot(
     task_meta_expiries: list[float] = []
     task_rows = [_task_to_summary_row(t, members_map, expiry_out=task_meta_expiries) for t in raw_tasks]
     latest_task_by_worker: dict[str, dict[str, Any]] = {}
+    tasks_by_worker: dict[str, list[dict[str, Any]]] = {}
     for row in task_rows:
         wn = str(row.get("workerName") or "")
-        if wn and wn not in latest_task_by_worker:
-            latest_task_by_worker[wn] = row
+        if wn:
+            tasks_by_worker.setdefault(wn, []).append(row)
+            if wn not in latest_task_by_worker:
+                latest_task_by_worker[wn] = row
 
     killed_workers = {
         str(mname).strip().lower()
@@ -1326,77 +1323,7 @@ def build_observer_snapshot(
         for k, v in members_map.items()
         if isinstance(v, dict)
     }
-    coord_entry = effective_members_map.get(models.Role.COORDINATOR.value) or {}
-    coord_killed_on_board = bool(coord_entry.get("killed")) or (
-        str(coord_entry.get("state") or "").strip().lower() == models.MemberState.KILLED.value
-    )
-    coord_cid_disc = str(meta.get("coordinatorConversationId") or coord_entry.get("conversationId") or "").strip()
-    if coord_cid_disc or meta.get("primaryConversationId"):
-        discovered_children = runtime_mod.discover_antigravity_child_members(
-            coord_cid_disc or None,
-            primary_cid=meta.get("primaryConversationId"),
-        )
-        known_meta_cids = {str(x).strip() for x in (meta.get("conversationIds") or []) if str(x).strip()}
-        missing_child_cids: list[str] = []
-        by_cid: dict[str, str] = {}
-        used_names_low: set[str] = set()
-        for mname, mrec in effective_members_map.items():
-            used_names_low.add(mname.lower())
-            mcid = str(mrec.get("conversationId") or "").strip()
-            if mcid:
-                by_cid[mcid] = mname
-        for child in discovered_children:
-            ccid = str(child.get("conversationId") or "").strip()
-            if not ccid:
-                continue
-            if ccid not in known_meta_cids and ccid not in missing_child_cids:
-                missing_child_cids.append(ccid)
-            existing_name = by_cid.get(ccid)
-            if existing_name and existing_name in effective_members_map:
-                ex = effective_members_map[existing_name]
-                if not ex.get("assignment") and child.get("assignment"):
-                    ex["assignment"] = child["assignment"]
-                if not ex.get("model") and child.get("requestedModel"):
-                    ex["model"] = child["requestedModel"]
-                if child.get("killed") and not ex.get("killed"):
-                    ex["killed"] = True
-                    ex["state"] = models.MemberState.KILLED.value
-                continue
-            cand_name = str(child.get("name") or "ide-agent").strip() or "ide-agent"
-            base_cand = cand_name
-            idx = 2
-            while cand_name.lower() in used_names_low:
-                suf = f"-{idx}"
-                cand_name = f"{base_cand[: max(1, 24 - len(suf))].rstrip('-')}{suf}"
-                idx += 1
-            used_names_low.add(cand_name.lower())
-            by_cid[ccid] = cand_name
-            is_child_killed = bool(child.get("killed") or coord_killed_on_board)
-            effective_members_map[cand_name] = {
-                "name": cand_name,
-                "role": child.get("role") or "engineer",
-                "tier": 2,
-                "runtime": "antigravity",
-                "state": models.MemberState.KILLED.value if is_child_killed else models.MemberState.WORKING.value,
-                "killed": is_child_killed,
-                "assignment": child.get("assignment") or "",
-                "channels": ["*"],
-                "parent": models.Role.COORDINATOR.value,
-                "conversationId": ccid,
-                "model": child.get("requestedModel"),
-                "provider": "antigravity",
-                "updatedAt": child.get("createdAt") or meta.get("updatedAt") or "",
-                "autoDiscovered": True,
-            }
-        if missing_child_cids:
-            try:
-                meta_unchanged = _stat_sig_triple(paths.meta_file) == base_sig_before[0]
-                meta = manager.store.upsert_meta(sid, extra_conversation_ids=missing_child_cids)
-                if meta_unchanged:
-                    base_sig_before = (_stat_sig_triple(paths.meta_file), *base_sig_before[1:])
-            except Exception:
-                pass
-
+    discovered_coord_cid: str | None = None
     for name, mem in effective_members_map.items():
         if not isinstance(mem, dict):
             continue
@@ -1588,14 +1515,15 @@ def build_observer_snapshot(
                 "elapsedMs": sub_el,
                 "summary": str(s.get("summary") or ""),
             })
-        member_tokens = dict((trow or {}).get("tokens") or runtime_mod._normalize_tokens_dict({}))
+        w_rows = tasks_by_worker.get(name, []) if not is_antigravity else []
+        member_tokens = _aggregate_tasks_tokens(w_rows) if w_rows else dict((trow or {}).get("tokens") or runtime_mod._normalize_tokens_dict({}))
         member_model = (trow or {}).get("model") or mem.get("model") or ""
         member_provider = (trow or {}).get("provider") or mem.get("provider") or ""
-        member_steps = int((trow or {}).get("steps") or 0)
-        member_tool_calls = int((trow or {}).get("toolCalls") or 0)
+        member_steps = sum(int(r.get("steps") or 0) for r in w_rows) if len(w_rows) > 1 else int((trow or {}).get("steps") or 0)
+        member_tool_calls = sum(int(r.get("toolCalls") or 0) for r in w_rows) if len(w_rows) > 1 else int((trow or {}).get("toolCalls") or 0)
         member_tps = float((trow or {}).get("tps") or 0.0)
-        member_elapsed_ms = int((trow or {}).get("elapsedMs") or 0)
-        member_llm_active_ms = int((trow or {}).get("llmActiveMs") or 0)
+        member_elapsed_ms = sum(int(r.get("elapsedMs") or 0) for r in w_rows) if len(w_rows) > 1 else int((trow or {}).get("elapsedMs") or 0)
+        member_llm_active_ms = sum(int(r.get("llmActiveMs") or 0) for r in w_rows) if len(w_rows) > 1 else int((trow or {}).get("llmActiveMs") or 0)
         if is_antigravity:
             ag_lookup_cids = [conv_id] if conv_id else []
             ag_prim_lookup = meta.get("primaryConversationId") if is_coord else None
@@ -1630,17 +1558,8 @@ def build_observer_snapshot(
                     member_llm_active_ms = int(ag_stats["llmActiveMs"])
                 if not conv_id and ag_stats.get("conversationId"):
                     conv_id = str(ag_stats["conversationId"])
-                if is_coord and conv_id and (
-                    not meta.get("coordinatorConversationId")
-                    or conv_id not in [str(x).strip() for x in (meta.get("conversationIds") or [])]
-                ):
-                    try:
-                        meta_unchanged = _stat_sig_triple(paths.meta_file) == base_sig_before[0]
-                        meta = manager.store.upsert_meta(sid, coordinator_conversation_id=conv_id)
-                        if meta_unchanged:
-                            base_sig_before = (_stat_sig_triple(paths.meta_file), *base_sig_before[1:])
-                    except Exception:
-                        pass
+                if is_coord and conv_id and not meta.get("coordinatorConversationId"):
+                    discovered_coord_cid = conv_id
             ag_updated_ms = runtime_mod._compute_coordinator_updated_ms(
                 mem,
                 meta if is_coord else {},
@@ -1734,17 +1653,11 @@ def build_observer_snapshot(
     members_out.sort(key=lambda m: (0 if m["role"] == models.Role.COORDINATOR.value else 1, m["name"]))
 
     narrator_member = _pick_narrator(members_out)
-    narrator_conv_id = str((narrator_member or {}).get("conversationId") or "").strip() or None
-    view_candidate_dirs = _narrator_view_candidate_dirs(narrator_conv_id)
-    view_sig_before = _compute_view_extras_sig(
-        paths.swarm_dir,
-        view_candidate_dirs=view_candidate_dirs,
-    )
-    view_info = _read_narrator_view(paths.swarm_dir, narrator_conv_id=narrator_conv_id)
     frames = board_mod.extract_screenshots(
         board,
         raw_tasks,
         workspace_path=meta.get("workspace"),
+        frames_dir=paths.frames_dir,
     )
     narrator_state = "absent"
     if narrator_member:
@@ -1765,15 +1678,6 @@ def build_observer_snapshot(
         narrator_member["state"] = narrator_state
         if narrator_trow and narrator_trow.get("endedAt"):
             narrator_member["transcriptMtime"] = _iso_to_epoch_ms(narrator_trow["endedAt"])
-        if view_info.get("exists") and view_info.get("jsonMtime"):
-            observed_by_view = max(
-                (int(m.get("seq") or 0) for m in messages_out if (m.get("ts") or 0) <= view_info["jsonMtime"]),
-                default=0,
-            )
-            if observed_by_view > narrator_member["lastReadSeq"]:
-                narrator_member["lastReadSeq"] = observed_by_view
-                narrator_member["last_read_seq"] = observed_by_view
-                narrator_member["unread"] = max(0, head - observed_by_view)
 
     # Edges graph (@mention / @all / via_channel)
     edges_out: list[dict[str, Any]] = []
@@ -1794,7 +1698,6 @@ def build_observer_snapshot(
         str(paths.swarm_dir),
         str(meta.get("workspace") or ""),
         *[str(m.get("worktreePath") or "") for m in members_out if isinstance(m, dict)],
-        str(view_info.get("dir") or ""),
         *[str(f.get("path") or "") for f in frames if isinstance(f, dict)],
     ]:
         clean_af = str(cand_af or "").strip()
@@ -1816,8 +1719,11 @@ def build_observer_snapshot(
     builtin_overview = _env_flag("SWARM_OVERVIEW", True)
     graph_tab = _env_flag("SWARM_GRAPH_TAB", True)
     raw_tab = _env_flag("SWARM_RAW_TAB", True)
+    is_archived = bool(meta.get("archived", False))
+    is_closed = bool(is_archived or board.get("closed", False))
+    resolved_coord_cid = meta.get("coordinatorConversationId") or discovered_coord_cid
 
-    telemetry_rollup = compute_swarm_telemetry(members_out)
+    telemetry_rollup = compute_swarm_telemetry(members_out, task_rows=task_rows)
     archive_count = board_mod.count_archived_messages(paths.board_file)
     plan = _normalize_plan_for_snapshot(
         board.get("plan") if isinstance(board.get("plan"), dict) else None,
@@ -1825,6 +1731,7 @@ def build_observer_snapshot(
         latest_task_by_worker=latest_task_by_worker,
         last_post_by=last_post_by,
         messages_out=messages_out,
+        is_closed=is_closed,
     )
 
     title = str(meta.get("title") or board.get("title") or sid)
@@ -1836,6 +1743,8 @@ def build_observer_snapshot(
             "member": req_member,
             "title": title,
             "head": head,
+            "archived": is_archived,
+            "closed": is_closed,
             "boardUpdated": board.get("updatedAt"),
             "metaUpdated": meta.get("updatedAt"),
             "planUpdated": (plan or {}).get("updatedAt"),
@@ -1908,19 +1817,15 @@ def build_observer_snapshot(
                 for r in task_rows[:30]
             ],
             "telemetry": etag_telemetry,
-            "viewExists": view_info.get("exists"),
-            "viewMtime": view_info.get("jsonMtime"),
-            "viewJsonErr": view_info.get("jsonError"),
-            "viewHtmlKey": view_info.get("htmlKey"),
-            "viewHtmlErr": view_info.get("htmlError"),
             "framesCount": len(frames),
             "archiveCount": archive_count,
         },
         sort_keys=True,
     )
     etag_src_bytes = etag_src.encode("utf-8")
-    etag_digest_r1 = hashlib.sha1(etag_src_bytes + b"|r1").hexdigest()[:16]
-    etag_digest_r0 = hashlib.sha1(etag_src_bytes + b"|r0").hexdigest()[:16]
+    rev_tag = int(board.get("revision") or meta.get("revision") or rev_before or 0)
+    etag_digest_r1 = f"{rev_tag:06x}{hashlib.sha1(etag_src_bytes + b'|r1').hexdigest()[:12]}"
+    etag_digest_r0 = f"{rev_tag:06x}{hashlib.sha1(etag_src_bytes + b'|r0').hexdigest()[:12]}"
     etag_digest = etag_digest_r1 if include_raw else etag_digest_r0
     etag = f"{sid}|{req_member}|{etag_digest}"
     known_clean = str(known_etag or "").strip().strip('"')
@@ -1933,7 +1838,6 @@ def build_observer_snapshot(
             "board": json.dumps(board, indent=2, ensure_ascii=False),
             "meta": json.dumps(meta, indent=2, ensure_ascii=False),
             "members": json.dumps({m["name"]: m for m in members_out}, indent=2, ensure_ascii=False),
-            "view": json.dumps(view_info["json"], indent=2, ensure_ascii=False) if view_info.get("json") else "",
             "archive": json.dumps(archived_tail, indent=2, ensure_ascii=False) if archive_count else "",
         }
 
@@ -1941,17 +1845,17 @@ def build_observer_snapshot(
     for cid_item in [
         *(meta.get("conversationIds") or []),
         meta.get("primaryConversationId"),
-        meta.get("coordinatorConversationId"),
+        resolved_coord_cid,
         *[m_item.get("conversationId") for m_item in members_out if m_item.get("runtime") == "antigravity"],
     ]:
         clean_c = str(cid_item or "").strip()
         if clean_c and clean_c not in conv_ids_list:
             conv_ids_list.append(clean_c)
 
-    # Record lightweight ETag signature only when state did not mutate between T0 (before reads) and T1 (after reads).
+    # Record O(1) DB-revision ETag cache entry when revision stayed stable across snapshot build.
     if not req_member:
         member_by_conv: dict[str, str] = {}
-        coord_cid_meta = str(meta.get("coordinatorConversationId") or "").strip()
+        coord_cid_meta = str(resolved_coord_cid or "").strip()
         if coord_cid_meta:
             member_by_conv[coord_cid_meta] = models.Role.COORDINATOR.value
         for m_item in members_out:
@@ -1967,32 +1871,28 @@ def build_observer_snapshot(
         for meta_exp_m in task_meta_expiries:
             if meta_exp_m < next_expiry_mono:
                 next_expiry_mono = meta_exp_m
-        view_dir_path = Path(str(view_info.get("dir") or paths.swarm_dir))
         sorted_ag_paths = tuple(sorted((Path(p) for p in ag_watch_map), key=lambda p: str(p)))
-        ag_sigs_before = tuple((str(p), ag_watch_map[str(p)]) for p in sorted_ag_paths)
-        light_sig_before = (base_sig_before, view_sig_before, ag_sigs_before)
-        light_sig_after = _compute_observer_light_sig(
-            paths,
-            runtime,
-            view_dir=view_dir_path,
-            view_candidate_dirs=view_candidate_dirs,
-            ag_transcript_paths=sorted_ag_paths,
-        )
+        rev_after, life_after, _ = manager.store.get_revision(sid)
+        rt_fp_after = runtime.get_observer_state_fingerprint()
         etag_cache_key = (str(paths.swarm_dir), sid)
         with _OBSERVER_ETAG_CACHE_LOCK:
-            if light_sig_before == light_sig_after:
+            if rev_after == rev_before and life_after == life_before and rt_fp_after == rt_fp_before:
+                cur_rev_sig = _compute_observer_rev_sig(
+                    manager,
+                    sid,
+                    runtime,
+                    ag_transcript_paths=sorted_ag_paths,
+                )
                 _OBSERVER_ETAG_CACHE[etag_cache_key] = {
-                    "sig": light_sig_before,
+                    "sig": cur_rev_sig,
                     "etagDigest": etag_digest,
                     "etagDigestR1": etag_digest_r1,
                     "etagDigestR0": etag_digest_r0,
                     "primaryConversationId": meta.get("primaryConversationId"),
-                    "coordinatorConversationId": meta.get("coordinatorConversationId"),
+                    "coordinatorConversationId": resolved_coord_cid,
                     "conversationIds": conv_ids_list,
                     "memberByConv": member_by_conv,
                     "nextExpiryMono": next_expiry_mono,
-                    "viewDir": view_dir_path,
-                    "viewCandidateDirs": view_candidate_dirs,
                     "agTranscriptPaths": sorted_ag_paths,
                     "agMissingLookups": tuple(ag_missing_lookups),
                 }
@@ -2011,11 +1911,13 @@ def build_observer_snapshot(
         "convTitle": title,
         "goal": meta.get("goal") or board.get("goal") or "",
         "mission": meta.get("mission") or board.get("mission") or "",
+        "archived": is_archived,
+        "closed": is_closed,
         "meta": meta,
         "workspace": meta.get("workspace"),
         "dir": str(paths.swarm_dir),
         "primaryConversationId": meta.get("primaryConversationId"),
-        "coordinatorConversationId": meta.get("coordinatorConversationId"),
+        "coordinatorConversationId": resolved_coord_cid,
         "conversationId": meta.get("primaryConversationId"),
         "conversationIds": conv_ids_list,
         "projectId": meta.get("projectId"),
@@ -2033,7 +1935,6 @@ def build_observer_snapshot(
         "urlHosts": url_hosts,
         "plan": plan,
         "frames": frames,
-        "view": view_info,
         "narrator": narrator_member,
         "narratorState": narrator_state,
         "builtinOverview": builtin_overview,
@@ -2047,60 +1948,45 @@ def build_observer_snapshot(
     }
 
 
+def _has_symlink_component_under(target: Path, root: Path) -> bool:
+    """Return True if `target` or any parent component up to `root` is a symlink/reparse point."""
+    try:
+        root_real = os.path.normcase(os.path.realpath(root))
+        cur = target
+        while True:
+            if cur.is_symlink():
+                return True
+            if os.path.normcase(os.path.realpath(cur)) == root_real:
+                break
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+    except OSError:
+        return True
+    return False
+
+
 def _resolve_frame_candidate_path(
     raw_path: str,
     *,
-    swarm_dir: Path,
-    ws_root: str | None = None,
+    frames_dir: Path,
 ) -> Path | None:
-    """Resolve a frame path (absolute or relative) against ws_root -> .worktrees/* -> swarm_dir without process CWD."""
-    norm = store.normalize_local_path(str(raw_path or "").strip())
+    """Resolve a frame path strictly inside `<swarm_dir>/frames` after pre-resolve safety validation."""
+    raw = str(raw_path or "").strip().strip("`\"'")
+    if not raw or "\x00" in raw or "%" in raw:
+        return None
+    norm = store.normalize_local_path(raw)
     if not norm:
         return None
     cand_path = Path(norm)
-    ws_clean = str(ws_root or "").strip()
-    ws_norm = Path(store.normalize_local_path(ws_clean)) if ws_clean else None
-
     if not cand_path.is_absolute():
-        if ws_norm is not None:
-            ws_cand = ws_norm / cand_path
-            if ws_cand.is_file():
-                return ws_cand
-            wt_dir = ws_norm / ".worktrees"
-            if wt_dir.is_dir():
-                try:
-                    for wt_entry in sorted(wt_dir.iterdir()):
-                        if wt_entry.is_dir():
-                            wt_cand = wt_entry / cand_path
-                            if wt_cand.is_file():
-                                return wt_cand
-                except OSError:
-                    pass
-        swarm_cand = swarm_dir / cand_path
-        if swarm_cand.is_file():
-            return swarm_cand
-        return (ws_norm / cand_path) if ws_norm is not None else swarm_cand
-
-    if not cand_path.is_file() and ws_norm is not None:
-        try:
-            real_cand = Path(os.path.realpath(cand_path))
-            real_ws = Path(os.path.realpath(ws_norm))
-            wt_base = real_ws / ".worktrees"
-            if real_cand.is_relative_to(wt_base):
-                rel_from_wt = real_cand.relative_to(wt_base)
-                if len(rel_from_wt.parts) >= 2:
-                    main_cand = real_ws / Path(*rel_from_wt.parts[1:])
-                    if main_cand.is_file():
-                        return main_cand
-            elif real_cand.is_relative_to(real_ws) and wt_base.is_dir():
-                rel_from_ws = real_cand.relative_to(real_ws)
-                for wt_entry in sorted(wt_base.iterdir()):
-                    if wt_entry.is_dir():
-                        wt_cand = wt_entry / rel_from_ws
-                        if wt_cand.is_file():
-                            return wt_cand
-        except (ValueError, OSError):
-            pass
+        rel_parts = [p for p in raw.replace("\\", "/").split("/") if p]
+        if rel_parts and rel_parts[0].lower() == "frames" and len(rel_parts) >= 2:
+            stripped = frames_dir / Path(*rel_parts[1:])
+            if stripped.is_file():
+                return stripped
+        return frames_dir / cand_path
     return cand_path
 
 
@@ -2110,81 +1996,28 @@ def _resolve_authorized_frame_paths(
 ) -> set[str]:
     sid = store.sanitize_swarm_id(swarm_id) or "default"
     paths = manager.store.paths(sid)
+    frames_dir = paths.frames_dir
     meta = manager.store.read_meta(sid) or {}
     ws_root = meta.get("workspace")
     board = manager.board_service.read_board(sid)
     tasks = manager.get_runtime(sid).get_task_snapshots()
 
     authorized: set[str] = set()
-    for s in board_mod.extract_screenshots(board, tasks, workspace_path=ws_root, limit=200):
+    for s in board_mod.extract_screenshots(board, tasks, workspace_path=ws_root, frames_dir=frames_dir, limit=200):
         raw_p = str(s.get("path") or "")
-        if raw_p:
-            resolved_p = _resolve_frame_candidate_path(raw_p, swarm_dir=paths.swarm_dir, ws_root=ws_root)
-            for p_cand in (Path(raw_p), resolved_p):
-                if p_cand is None:
-                    continue
-                try:
-                    authorized.add(os.path.normcase(os.path.realpath(p_cand)))
-                except OSError:
-                    pass
-    view_info = _read_narrator_view(paths.swarm_dir)
-    vjson = view_info.get("json") if isinstance(view_info.get("json"), dict) else {}
-    for fr in ((vjson.get("reel") or {}).get("frames") or []):
-        if isinstance(fr, dict) and isinstance(fr.get("path"), str):
-            resolved_fr = _resolve_frame_candidate_path(fr["path"], swarm_dir=paths.swarm_dir, ws_root=ws_root)
-            if resolved_fr is not None:
-                try:
-                    authorized.add(os.path.normcase(os.path.realpath(resolved_fr)))
-                except OSError:
-                    pass
-    return authorized
-
-
-async def _sse_task_stream(
-    runtime: runtime_mod.SwarmRuntime,
-    task_id: str,
-    req_id: Any,
-    *,
-    initial_task: dict[str, Any],
-    is_rest: bool = False,
-) -> AsyncIterator[str]:
-    q = runtime.subscribe(task_id)
-    with _SSE_SUBSCRIBERS_LOCK:
-        _ACTIVE_SSE_QUEUES.add(q)
-    try:
-        if is_rest:
-            yield f"event: snapshot\ndata: {json.dumps({'task': initial_task}, ensure_ascii=False)}\n\n"
-        else:
-            yield f"data: {json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': {'task': initial_task}}, ensure_ascii=False)}\n\n"
-
-        if ((initial_task.get("status") or {}).get("state")) in models.TERMINAL_STATES:
-            return
-        while True:
-            try:
-                ev = await asyncio.wait_for(q.get(), timeout=15.0)
-            except asyncio.TimeoutError:
-                yield ": keepalive\n\n"
+        if not raw_p:
+            continue
+        resolved_p = _resolve_frame_candidate_path(raw_p, frames_dir=frames_dir)
+        for p_cand in (resolved_p,):
+            if p_cand is None:
                 continue
-            except asyncio.CancelledError:
-                break
-            if ev is None:
-                try:
-                    final_task = await runtime.run_on_loop(runtime.get_task, task_id, include_artifacts=True)
-                    if is_rest:
-                        yield f"event: done\ndata: {json.dumps({'task': final_task}, ensure_ascii=False)}\n\n"
-                    else:
-                        yield f"data: {json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': {'task': final_task}}, ensure_ascii=False)}\n\n"
-                except Exception:
-                    pass
-                break
-            if is_rest:
-                yield f"event: update\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
-            else:
-                yield f"data: {json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': ev}, ensure_ascii=False)}\n\n"
-    finally:
-        with _SSE_SUBSCRIBERS_LOCK:
-            _ACTIVE_SSE_QUEUES.discard(q)
-        runtime.unsubscribe(task_id, q)
+            if not store.is_path_within(p_cand, [frames_dir]):
+                continue
+            try:
+                authorized.add(os.path.normcase(os.path.realpath(p_cand)))
+            except OSError:
+                pass
+    return authorized
 
 
 def _resolve_member_for_conversation(snap: dict[str, Any], conv_id: str | None) -> str | None:
@@ -2214,7 +2047,7 @@ async def _sse_board_events_stream(
     sid: str | None = store.sanitize_swarm_id(swarm_id) or None if swarm_id else None
     clean_conv = str(conversation_id or "").strip() or None
     if sid is None and clean_conv:
-        sid = await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, clean_conv)
+        sid = await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, clean_conv, include_closed=True)
 
     if sid is None:
         empty_payload = {"conversationId": clean_conv, "swarm": None, "member": None}
@@ -2228,7 +2061,7 @@ async def _sse_board_events_stream(
                 return
             poll_delay = min(5.0, poll_delay * 1.5)
             if clean_conv:
-                sid = await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, clean_conv)
+                sid = await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, clean_conv, include_closed=True)
             if sid is None and (time.monotonic() - last_keepalive) >= 15.0:
                 last_keepalive = time.monotonic()
                 yield ": keepalive\n\n"
@@ -2321,101 +2154,18 @@ async def _sse_board_events_stream(
         manager.unsubscribe_board(sid, q)
 
 
-async def _sse_internal_wake_events_stream(
-    manager: runtime_mod.SwarmManager,
-    *,
-    since_map: dict[str, Any] | None = None,
-) -> AsyncIterator[str]:
-    q = manager.subscribe_wake_events()
-    with _SSE_SUBSCRIBERS_LOCK:
-        _ACTIVE_SSE_QUEUES.add(q)
-    try:
-        active_swarms = await asyncio.to_thread(manager.list_active_wake_swarms)
-        ready_payload = {"ok": True, "swarms": active_swarms}
-        yield f"event: ready\ndata: {json.dumps(ready_payload, ensure_ascii=False)}\n\n"
-
-        sent_keys: OrderedDict[tuple[str, str, int, int], None] = OrderedDict()
-        sent_board_keys: OrderedDict[tuple[str, str, int], None] = OrderedDict()
-
-        def _remember(ev: dict[str, Any]) -> bool:
-            sid = str(ev.get("swarmId") or "")
-            etype = str(ev.get("type") or "")
-            seq_v = int(ev.get("seq") or 0)
-            wseq_v = int(ev.get("wakeSeq") or 0)
-            full_key = (sid, etype, seq_v, wseq_v)
-            if full_key in sent_keys:
-                return False
-            if not ev.get("synthetic") and seq_v > 0:
-                bkey = (sid, etype, seq_v)
-                if bkey in sent_board_keys:
-                    return False
-                sent_board_keys[bkey] = None
-                sent_board_keys.move_to_end(bkey)
-                while len(sent_board_keys) > 4096:
-                    sent_board_keys.popitem(last=False)
-            sent_keys[full_key] = None
-            sent_keys.move_to_end(full_key)
-            while len(sent_keys) > 4096:
-                sent_keys.popitem(last=False)
-            return True
-
-        if since_map:
-            catchup = await asyncio.to_thread(manager.get_wake_catchup_events, since_map)
-            for ev in catchup:
-                etype = str(ev.get("type") or "")
-                if etype not in ("coordinator_wake", "primary_wake"):
-                    continue
-                if not _remember(ev):
-                    continue
-                ev_id = int(ev.get("wakeSeq") or ev.get("seq") or 0)
-                yield f"id: {ev_id}\nevent: {etype}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
-
-        while True:
-            try:
-                ev = await asyncio.wait_for(q.get(), timeout=15.0)
-            except asyncio.TimeoutError:
-                yield ": keepalive\n\n"
-                continue
-            except asyncio.CancelledError:
-                break
-
-            if ev is None:
-                break
-
-            etype = str(ev.get("type") or "")
-            if etype not in ("coordinator_wake", "primary_wake"):
-                continue
-            if not _remember(ev):
-                continue
-            ev_id = int(ev.get("wakeSeq") or ev.get("seq") or 0)
-            yield f"id: {ev_id}\nevent: {etype}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
-    finally:
-        with _SSE_SUBSCRIBERS_LOCK:
-            _ACTIVE_SSE_QUEUES.discard(q)
-        manager.unsubscribe_wake_events(q)
-
-
 def create_a2a_app(
     manager: runtime_mod.SwarmManager,
     *,
     http_url: str = "http://127.0.0.1:9910",
     bearer_token: str | None = None,
 ) -> Starlette:
-    """Create a Starlette ASGI app exposing A2A v1.0, read-only observer routes, and internal CLI hook."""
-
-    async def _resolve_scope(
-        request: Request,
-        body: dict[str, Any] | None = None,
-    ) -> tuple[str, runtime_mod.SwarmRuntime]:
-        s_hint, c_hint, w_hint = _extract_scope_hints(request, body)
-        sid = await asyncio.to_thread(
-            manager.resolve_swarm_id,
-            swarm_id=s_hint,
-            conversation_id=c_hint,
-            workspace=w_hint,
-        )
-        rt = await asyncio.to_thread(manager.get_runtime, sid)
-        return sid, rt
+    """Create a Starlette ASGI app with mandatory CSPRNG bearer auth, capability-scoped `/internal/*`, and reactive deliveries."""
+    effective_bearer = (
+        str(bearer_token or "").strip()
+        or str(os.environ.get("HERMES_A2A_HTTP_TOKEN") or "").strip()
+        or secrets.token_urlsafe(32)
+    )
 
     def _wake_all_sse_subscribers() -> None:
         with _SSE_SUBSCRIBERS_LOCK:
@@ -2438,227 +2188,10 @@ def create_a2a_app(
             _wake_all_sse_subscribers()
             await manager.shutdown()
 
-    async def agent_card(request: Request) -> Response:
-        if (denied := _check_auth(request, bearer_token)) is not None:
-            return denied
-        profile = request.query_params.get("profile") or "default"
-        cat = await asyncio.to_thread(catalog_mod.get_hermes_catalog, profile)
-        return JSONResponse(models.build_hermes_agent_card(cat, profile=profile, http_url=http_url))
-
-    async def rpc_endpoint(request: Request) -> Response:
-        if (denied := _check_auth(request, bearer_token)) is not None:
-            return denied
-        raw_bytes, size_err = await _read_bounded_body(request)
-        if size_err is not None:
-            return JSONResponse(
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request body too large"}},
-                status_code=413,
-            )
-        assert raw_bytes is not None
-        try:
-            body = json.loads(raw_bytes.decode("utf-8"))
-        except Exception:
-            return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, status_code=400)
-        if not isinstance(body, dict):
-            return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}, status_code=400)
-
-        req_id = body.get("id")
-        method = str(body.get("method") or "")
-        params = body.get("params") if isinstance(body.get("params"), dict) else {}
-        _, runtime = await _resolve_scope(request, params)
-
-        def _rpc_ok(result: Any) -> JSONResponse:
-            return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": result})
-
-        def _rpc_err(code: int, message: str) -> JSONResponse:
-            return JSONResponse({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
-
-        try:
-            if method in ("SendMessage", "message/send"):
-                msg = params.get("message") or {}
-                parts = msg.get("parts") or ([models.text_part(str(msg["text"]))] if "text" in msg else [])
-                conf = params.get("configuration") if isinstance(params.get("configuration"), dict) else {}
-                wcfg = _extract_worker_config(params)
-                task = await runtime.run_on_loop(
-                    runtime.send_message,
-                    message_parts=parts,
-                    context_id=msg.get("contextId") or params.get("contextId"),
-                    task_id=msg.get("taskId") or params.get("taskId"),
-                    config=wcfg,
-                    return_immediately=bool(conf.get("returnImmediately", False)),
-                    history_length=conf.get("historyLength"),
-                )
-                return _rpc_ok({"task": task})
-
-            if method in ("SendStreamingMessage", "message/stream"):
-                msg = params.get("message") or {}
-                parts = msg.get("parts") or ([models.text_part(str(msg["text"]))] if "text" in msg else [])
-                conf = params.get("configuration") if isinstance(params.get("configuration"), dict) else {}
-                wcfg = _extract_worker_config(params)
-                task = await runtime.run_on_loop(
-                    runtime.send_message,
-                    message_parts=parts,
-                    context_id=msg.get("contextId") or params.get("contextId"),
-                    task_id=msg.get("taskId") or params.get("taskId"),
-                    config=wcfg,
-                    return_immediately=True,
-                    history_length=conf.get("historyLength"),
-                )
-                with _SSE_SUBSCRIBERS_LOCK:
-                    if len(_ACTIVE_SSE_QUEUES) >= _MAX_SSE_SUBSCRIBERS:
-                        return JSONResponse({"error": "Too many active SSE subscribers"}, status_code=503)
-                return StreamingResponse(
-                    _sse_task_stream(runtime, task["id"], req_id, initial_task=task, is_rest=False),
-                    media_type="text/event-stream",
-                )
-
-            if method in ("GetTask", "tasks/get"):
-                task_id = str(params.get("id") or params.get("taskId") or "")
-                task = await runtime.run_on_loop(
-                    runtime.get_task,
-                    task_id,
-                    history_length=params.get("historyLength"),
-                    include_artifacts=bool(params.get("includeArtifacts", True)),
-                )
-                return _rpc_ok(task)
-
-            if method in ("ListTasks", "tasks/list"):
-                res = await runtime.run_on_loop(
-                    runtime.list_tasks,
-                    context_id=params.get("contextId"),
-                    state=params.get("status"),
-                    include_artifacts=bool(params.get("includeArtifacts", False)),
-                    history_length=params.get("historyLength"),
-                    page_size=int(params.get("pageSize") or 50),
-                    page_token=str(params.get("pageToken") or ""),
-                )
-                return _rpc_ok(res)
-
-            if method in ("CancelTask", "tasks/cancel"):
-                task_id = str(params.get("id") or params.get("taskId") or "")
-                task = await runtime.run_on_loop(runtime.cancel_task, task_id)
-                return _rpc_ok(task)
-
-            if method in ("SubscribeToTask", "tasks/subscribe"):
-                with _SSE_SUBSCRIBERS_LOCK:
-                    if len(_ACTIVE_SSE_QUEUES) >= _MAX_SSE_SUBSCRIBERS:
-                        return JSONResponse({"error": "Too many active SSE subscribers"}, status_code=503)
-                task_id = str(params.get("id") or params.get("taskId") or "")
-                task = await runtime.run_on_loop(runtime.get_task, task_id, include_artifacts=True)
-                return StreamingResponse(
-                    _sse_task_stream(runtime, task_id, req_id, initial_task=task, is_rest=False),
-                    media_type="text/event-stream",
-                )
-
-            return _rpc_err(-32601, f"Method not found: {method}")
-        except KeyError as exc:
-            return _rpc_err(-32001, str(exc))
-        except RuntimeError as exc:
-            msg = str(exc)
-            code = -32002 if "TaskNotCancelableError" in msg else -32000
-            return _rpc_err(code, msg)
-        except ValueError as exc:
-            return _rpc_err(-32602, str(exc))
-        except Exception as exc:
-            return _rpc_err(-32603, str(exc))
-
-    async def rest_send_message(request: Request) -> Response:
-        if (denied := _check_auth(request, bearer_token)) is not None:
-            return denied
-        params, err_resp = await _read_json_body(request)
-        if err_resp is not None:
-            return err_resp
-        assert params is not None
-        _, runtime = await _resolve_scope(request, params)
-        msg = params.get("message") if isinstance(params.get("message"), dict) else {}
-        parts = msg.get("parts") or ([models.text_part(str(msg["text"]))] if "text" in msg else [])
-        conf = params.get("configuration") if isinstance(params.get("configuration"), dict) else {}
-        try:
-            task = await runtime.run_on_loop(
-                runtime.send_message,
-                message_parts=parts,
-                context_id=msg.get("contextId") or params.get("contextId"),
-                task_id=msg.get("taskId") or params.get("taskId"),
-                config=_extract_worker_config(params),
-                return_immediately=bool(conf.get("returnImmediately", False)),
-                history_length=conf.get("historyLength"),
-            )
-            return JSONResponse({"task": task})
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except PermissionError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=403)
-        except KeyError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
-        except RuntimeError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=409)
-
-    async def rest_list_tasks(request: Request) -> Response:
-        if (denied := _check_auth(request, bearer_token)) is not None:
-            return denied
-        _, runtime = await _resolve_scope(request)
-        qp = request.query_params
-        raw_ps = qp.get("pageSize")
-        try:
-            page_size = max(1, min(500, int(raw_ps) if raw_ps is not None and str(raw_ps).strip() != "" else 50))
-        except (TypeError, ValueError):
-            return JSONResponse({"error": "Invalid pageSize"}, status_code=400)
-        res = await runtime.run_on_loop(
-            runtime.list_tasks,
-            context_id=qp.get("contextId"),
-            state=qp.get("status"),
-            include_artifacts=qp.get("includeArtifacts", "false").lower() == "true",
-            page_size=page_size,
-            page_token=qp.get("pageToken") or "",
-        )
-        return JSONResponse(res)
-
-    async def rest_get_task(request: Request) -> Response:
-        if (denied := _check_auth(request, bearer_token)) is not None:
-            return denied
-        _, runtime = await _resolve_scope(request)
-        task_id = request.path_params["task_id"]
-        try:
-            task = await runtime.run_on_loop(runtime.get_task, task_id, include_artifacts=True)
-            return JSONResponse(task)
-        except KeyError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
-
-    async def rest_cancel_task(request: Request) -> Response:
-        if (denied := _check_auth(request, bearer_token)) is not None:
-            return denied
-        _, runtime = await _resolve_scope(request)
-        task_id = request.path_params["task_id"]
-        try:
-            task = await runtime.run_on_loop(runtime.cancel_task, task_id)
-            return JSONResponse(task)
-        except KeyError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
-        except RuntimeError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=409)
-
-    async def rest_subscribe_task(request: Request) -> Response:
-        if (denied := _check_auth(request, bearer_token)) is not None:
-            return denied
-        with _SSE_SUBSCRIBERS_LOCK:
-            if len(_ACTIVE_SSE_QUEUES) >= _MAX_SSE_SUBSCRIBERS:
-                return JSONResponse({"error": "Too many active SSE subscribers"}, status_code=503)
-        _, runtime = await _resolve_scope(request)
-        task_id = request.path_params["task_id"]
-        try:
-            task = await runtime.run_on_loop(runtime.get_task, task_id, include_artifacts=True)
-        except KeyError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
-        return StreamingResponse(
-            _sse_task_stream(runtime, task_id, None, initial_task=task, is_rest=True),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
-
     # --- Read-only Observer Board Routes (1:1 session-bound) ---
 
     async def board_get(request: Request) -> Response:
-        if (denied := _check_auth(request, bearer_token, manager)) is not None:
+        if (denied := _check_auth(request, effective_bearer, manager)) is not None:
             return denied
         _, conv_id, _ = _extract_scope_hints(request)
         if not conv_id:
@@ -2668,7 +2201,7 @@ def create_a2a_app(
                 "member": None,
             })
 
-        sid = await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, conv_id)
+        sid = await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, conv_id, include_closed=True)
         if not sid:
             return JSONResponse({
                 "conversationId": conv_id,
@@ -2679,14 +2212,7 @@ def create_a2a_app(
         qp = request.query_params
         q_etag = (qp.get("etag") or "").strip().strip('"')
         hdr_etag = (request.headers.get("if-none-match") or "").strip().strip('"')
-        compact_q = str(qp.get("compact") or "").strip().lower() in ("1", "true", "yes")
-        inc_raw_q = qp.get("include_raw")
-        if inc_raw_q is None:
-            inc_raw_q = qp.get("includeRaw")
-        if inc_raw_q is not None and str(inc_raw_q).strip() != "":
-            include_raw = str(inc_raw_q).strip().lower() not in ("0", "false", "no", "off")
-        else:
-            include_raw = not compact_q
+        include_raw = _parse_include_raw(qp)
 
         known_tok = q_etag or hdr_etag
         if known_tok:
@@ -2740,7 +2266,7 @@ def create_a2a_app(
         return JSONResponse(snap, headers={"ETag": str(snap.get("etag") or "")})
 
     async def board_events(request: Request) -> Response:
-        if (denied := _check_auth(request, bearer_token, manager)) is not None:
+        if (denied := _check_auth(request, effective_bearer, manager)) is not None:
             return denied
         with _SSE_SUBSCRIBERS_LOCK:
             if len(_ACTIVE_SSE_QUEUES) >= _MAX_SSE_SUBSCRIBERS:
@@ -2755,14 +2281,7 @@ def create_a2a_app(
             since_seq = max(0, int(raw_since))
         except ValueError:
             since_seq = 0
-        compact_q = str(qp.get("compact") or "").strip().lower() in ("1", "true", "yes")
-        inc_raw_q = qp.get("include_raw")
-        if inc_raw_q is None:
-            inc_raw_q = qp.get("includeRaw")
-        if inc_raw_q is not None and str(inc_raw_q).strip() != "":
-            include_raw = str(inc_raw_q).strip().lower() not in ("0", "false", "no", "off")
-        else:
-            include_raw = not compact_q
+        include_raw = _parse_include_raw(qp)
         return StreamingResponse(
             _sse_board_events_stream(
                 manager,
@@ -2776,7 +2295,7 @@ def create_a2a_app(
         )
 
     async def board_member_history(request: Request) -> Response:
-        if (denied := _check_auth(request, bearer_token, manager)) is not None:
+        if (denied := _check_auth(request, effective_bearer, manager)) is not None:
             return denied
         qp = request.query_params
         member_name = str(qp.get("member") or "").strip()
@@ -2785,7 +2304,7 @@ def create_a2a_app(
         _, conv_id, _ = _extract_scope_hints(request)
         if not conv_id:
             return JSONResponse({"error": "conversationId is required", "messages": []}, status_code=404)
-        sid = await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, conv_id)
+        sid = await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, conv_id, include_closed=True)
         if not sid:
             return JSONResponse({"error": "Swarm not found for conversation", "messages": []}, status_code=404)
         raw_after = qp.get("after_id")
@@ -2818,6 +2337,7 @@ def create_a2a_app(
                 runtime=rt,
             )
             meta = await asyncio.to_thread(manager.store.read_meta, sid) or models.default_swarm_meta(sid)
+            board_doc = await asyncio.to_thread(manager.board_service.read_board, sid)
             if isinstance(res, dict):
                 res.setdefault("ok", True)
                 res.setdefault("swarm", sid)
@@ -2833,10 +2353,16 @@ def create_a2a_app(
                 if not res.get("conversationId"):
                     res["conversationId"] = meta.get("primaryConversationId") or meta.get("coordinatorConversationId")
                 existing_cids = [str(c).strip() for c in (res.get("conversationIds") or []) if str(c).strip()]
+                member_cids = [
+                    str(m.get("conversationId") or "").strip()
+                    for m in (board_doc.get("members") or {}).values()
+                    if isinstance(m, dict) and str(m.get("conversationId") or "").strip()
+                ]
                 merged_cids: list[str] = []
                 for item in [
                     *existing_cids,
                     *(meta.get("conversationIds") or []),
+                    *member_cids,
                     meta.get("primaryConversationId"),
                     meta.get("coordinatorConversationId"),
                 ]:
@@ -2854,14 +2380,14 @@ def create_a2a_app(
             return JSONResponse({"error": str(exc)}, status_code=500)
 
     async def board_raw(request: Request) -> Response:
-        if (denied := _check_auth(request, bearer_token, manager)) is not None:
+        if (denied := _check_auth(request, effective_bearer, manager)) is not None:
             return denied
         qp = request.query_params
         kind = str(qp.get("kind") or "archive").strip().lower()
         _, conv_id, _ = _extract_scope_hints(request)
         if not conv_id:
             return JSONResponse({"error": "conversationId is required"}, status_code=404)
-        sid = await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, conv_id)
+        sid = await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, conv_id, include_closed=True)
         if not sid:
             return JSONResponse({"error": "Swarm not found for conversation"}, status_code=404)
         if kind == "archive":
@@ -2899,7 +2425,7 @@ def create_a2a_app(
         return JSONResponse({"swarm": sid, "kind": kind, "content": raw_map.get(kind, "")})
 
     async def board_frame(request: Request) -> Response:
-        if (denied := _check_auth(request, bearer_token, manager)) is not None:
+        if (denied := _check_auth(request, effective_bearer, manager)) is not None:
             return denied
         raw_path = str(request.query_params.get("path") or "").strip()
         if not raw_path or "\x00" in raw_path or "%" in raw_path:
@@ -2909,15 +2435,16 @@ def create_a2a_app(
         raw_parts = cleaned.replace("\\", "/").split("/")
         if ".." in raw_parts:
             return JSONResponse({"error": "Forbidden path traversal"}, status_code=403)
+        if not store.is_safe_local_path(cleaned):
+            return JSONResponse({"error": "Forbidden unsafe path"}, status_code=403)
 
         ext = Path(cleaned).suffix.lower()
         if ext not in _FRAME_CONTENT_TYPES:
             return JSONResponse({"error": f"Unsupported extension '{ext}'"}, status_code=403)
 
-        # Resolve swarm strictly from conversationId (or explicit swarm for internal/CLI; never query `workspace`).
         s_hint, c_hint, _ = _extract_scope_hints(request)
         if c_hint:
-            sid = await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, c_hint)
+            sid = await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, c_hint, include_closed=True)
             if not sid:
                 return JSONResponse({"error": "Swarm not found for conversation"}, status_code=404)
         elif s_hint:
@@ -2927,21 +2454,17 @@ def create_a2a_app(
         else:
             return JSONResponse({"error": "conversationId or swarm is required"}, status_code=400)
 
-        swarm_dir = manager.store.paths(sid).swarm_dir
-        meta = await asyncio.to_thread(manager.store.read_meta, sid) or {}
-        ws_root = str(meta.get("workspace") or "").strip()
+        frames_dir = manager.store.paths(sid).frames_dir
 
         def _load_frame_sync() -> tuple[bytes | None, int, str]:
-            cand_path = _resolve_frame_candidate_path(cleaned, swarm_dir=swarm_dir, ws_root=ws_root)
+            cand_path = _resolve_frame_candidate_path(cleaned, frames_dir=frames_dir)
             if cand_path is None:
                 return None, 400, "Invalid path"
-
-            allowed_roots: list[Path] = [swarm_dir, *_allowed_app_data_brain_roots()]
-            if ws_root:
-                allowed_roots.append(Path(store.normalize_local_path(ws_root)))
-            if not store.is_path_within(cand_path, allowed_roots):
+            # Strict containment inside `<swarm_dir>/frames` ONLY (zero brain-dir or workspace traversal!)
+            if not store.is_path_within(cand_path, [frames_dir]):
                 return None, 403, "Forbidden frame root"
-
+            if _has_symlink_component_under(cand_path, frames_dir):
+                return None, 403, "Forbidden symlink frame"
             try:
                 real_cand = Path(os.path.realpath(cand_path))
             except OSError:
@@ -2986,14 +2509,16 @@ def create_a2a_app(
         )
 
     async def board_ui(request: Request) -> Response:
-        if bearer_token:
-            q_tok = str(request.query_params.get("token") or "").strip()
-            if not q_tok or not hmac.compare_digest(q_tok, bearer_token):
-                if (denied := _check_auth(request, bearer_token, manager)) is not None:
-                    return denied
-        elif (denied := _check_auth(request, None)) is not None:
+        if (denied := _check_host_header(request)) is not None:
             return denied
-        idx = _BOARD_UI_DIR / "index.html"
+        if (denied := _check_csrf_headers(request)) is not None:
+            return denied
+        q_tok = str(request.query_params.get("token") or "").strip()
+        if not (q_tok and hmac.compare_digest(q_tok, effective_bearer)):
+            if (denied := _check_auth(request, effective_bearer, manager)) is not None:
+                return denied
+        ui_dir = _resolve_board_ui_dir()
+        idx = ui_dir / "index.html"
         if not await asyncio.to_thread(idx.is_file):
             return JSONResponse({"error": "Board UI not found"}, status_code=404)
         html_text = await asyncio.to_thread(idx.read_text, encoding="utf-8", errors="replace")
@@ -3004,23 +2529,34 @@ def create_a2a_app(
         )
 
     async def board_preload_js(request: Request) -> Response:
-        host_err = "Forbidden host without bearer token" if not bearer_token else "Forbidden host"
-        if (denied := _check_host_header(request, error_message=host_err)) is not None:
+        if (denied := _check_host_header(request)) is not None:
+            return denied
+        if (denied := _check_csrf_headers(request)) is not None:
             return denied
         shim = (
             "(function(){\n"
             "  var params = new URLSearchParams(location.search || '');\n"
             "  var conv = params.get('conversationId') || '';\n"
             "  var token = params.get('token') || '';\n"
+            "  if (token && window.history && window.history.replaceState) {\n"
+            "    params.delete('token');\n"
+            "    var cleanQs = params.toString();\n"
+            "    var cleanUrl = location.pathname + (cleanQs ? '?' + cleanQs : '') + (location.hash || '');\n"
+            "    try { window.history.replaceState(null, '', cleanUrl); } catch (e) {}\n"
+            "  }\n"
             "  var origFetch = window.fetch.bind(window);\n"
             "  window.sidecar = window.sidecar || {\n"
             "    conversationId: conv,\n"
             "    fetch: function(url, init) {\n"
             "      var opts = Object.assign({}, init || {});\n"
             "      if (token) {\n"
-            "        var hdrs = new Headers(opts.headers || {});\n"
-            "        if (!hdrs.has('Authorization')) hdrs.set('Authorization', 'Bearer ' + token);\n"
-            "        opts.headers = hdrs;\n"
+            "        var sameOrigin = false;\n"
+            "        try { sameOrigin = new URL(String(url), location.href).origin === location.origin; } catch (e) { sameOrigin = false; }\n"
+            "        if (sameOrigin) {\n"
+            "          var hdrs = new Headers(opts.headers || {});\n"
+            "          if (!hdrs.has('Authorization')) hdrs.set('Authorization', 'Bearer ' + token);\n"
+            "          opts.headers = hdrs;\n"
+            "        }\n"
             "      }\n"
             "      return origFetch(url, opts);\n"
             "    }\n"
@@ -3034,90 +2570,51 @@ def create_a2a_app(
         )
 
     async def board_ui_asset(request: Request) -> Response:
-        host_err = "Forbidden host without bearer token" if not bearer_token else "Forbidden host"
-        if (denied := _check_host_header(request, error_message=host_err)) is not None:
+        if (denied := _check_host_header(request)) is not None:
+            return denied
+        if (denied := _check_csrf_headers(request)) is not None:
             return denied
         rel = str(request.path_params.get("asset_name") or "").strip().lstrip("/")
         if not rel or "/" in rel or "\\" in rel or ".." in rel:
             return JSONResponse({"error": "Not found"}, status_code=404)
-        target = _BOARD_UI_DIR / rel
+        ui_dir = _resolve_board_ui_dir()
+        target = ui_dir / rel
         if target.suffix.lower() not in _ASSET_CONTENT_TYPES:
             return JSONResponse({"error": "Not found"}, status_code=404)
-        if not store.is_path_within(target, [_BOARD_UI_DIR]) or not await asyncio.to_thread(target.is_file):
+        if not store.is_path_within(target, [ui_dir]) or not await asyncio.to_thread(target.is_file):
             return JSONResponse({"error": "Not found"}, status_code=404)
         ctype = _ASSET_CONTENT_TYPES[target.suffix.lower()]
         raw_bytes = await asyncio.to_thread(target.read_bytes)
         return Response(content=raw_bytes, media_type=ctype, headers={"Cache-Control": "no-cache"})
 
-    # --- Internal Loopback CLI Hook ---
+    # --- Internal Loopback Board & Reactive Delivery APIs ---
 
-    async def internal_board_post(request: Request) -> Response:
-        if (denied := _check_loopback_internal_auth(request, manager)) is not None:
-            return denied
-        manager._ensure_host_loop(asyncio.get_running_loop())
-        body, err_resp = await _read_json_body(request)
-        if err_resp is not None:
-            return err_resp
-        assert body is not None
-
-        summary = str(body.get("summary") or "").strip()
-        if not summary:
-            return JSONResponse({"error": "summary is required"}, status_code=400)
-
-        raw_sid = body.get("swarmId") or body.get("swarm_id") or body.get("swarm")
-        raw_conv = body.get("conversationId") or body.get("conversation_id")
-        if raw_sid and str(raw_sid).strip():
-            sid = store.sanitize_swarm_id(str(raw_sid)) or "default"
-        elif raw_conv and str(raw_conv).strip():
-            conv_str = str(raw_conv).strip()
-            sid = (
-                await asyncio.to_thread(manager.store.resolve_swarm_for_conversation, conv_str)
-                or store.derive_swarm_id(conversation_id=conv_str)
-            )
-        else:
-            sid = store.sanitize_swarm_id(os.environ.get("HERMES_A2A_SWARM_ID")) or "default"
-        raw_kind = str(body.get("kind") or body.get("type") or models.MessageType.POST.value).strip().lower() or models.MessageType.POST.value
-        raw_control = body.get("control") if isinstance(body.get("control"), dict) else None
-        try:
-            msg = await asyncio.to_thread(
-                manager.board_service.post_message,
-                sender=str(body.get("sender") or body.get("agent") or "worker"),
-                summary=summary,
-                msg_type=raw_kind,
-                channel=str(body.get("channel") or "main"),
-                to=body.get("to") if isinstance(body.get("to"), list) else None,
-                details=str(body.get("details") or ""),
-                files=body.get("files") if isinstance(body.get("files"), list) else None,
-                reply_to=body.get("replyTo") or body.get("reply_to"),
-                thread_id=body.get("threadId") or body.get("thread_id"),
-                task_id=body.get("taskId") or body.get("task_id"),
-                context_id=body.get("contextId") or body.get("context_id"),
-                sender_role=body.get("senderRole") or body.get("sender_role"),
-                control=raw_control,
-                swarm_id=sid,
-            )
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except PermissionError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=403)
-        if raw_kind and not msg.get("kind") and raw_kind != msg.get("type"):
-            def _persist_raw_kind() -> None:
-                with manager.board_service._locked_board(sid, mutate=True) as (_, brd, _):
-                    for item in brd.get("messages") or []:
-                        if isinstance(item, dict) and item.get("seq") == msg.get("seq"):
-                            item["kind"] = raw_kind
-                            break
-            await asyncio.to_thread(_persist_raw_kind)
-            msg["kind"] = raw_kind
-        return JSONResponse(msg)
-
-    async def _resolve_internal_swarm_id(body: dict[str, Any]) -> tuple[str, Path | None]:
+    async def _resolve_internal_scope(
+        identity: _InternalIdentity,
+        body: dict[str, Any],
+    ) -> tuple[str, Path | None]:
         raw_sid = body.get("swarmId") or body.get("swarm_id") or body.get("swarm")
         raw_conv = body.get("conversationId") or body.get("conversation_id")
         raw_bdir = body.get("swarm_dir") or body.get("board_dir")
-        bdir_path = Path(store.normalize_local_path(str(raw_bdir))) if raw_bdir and str(raw_bdir).strip() else None
-        if bdir_path is not None and not store.is_path_within(bdir_path, [manager.store.state_dir]):
-            raise PermissionError("board_dir must be within state_dir")
+
+        if identity.is_scoped:
+            if raw_bdir and str(raw_bdir).strip():
+                raise PermissionError("Scoped capability tokens cannot override board_dir")
+            if raw_sid and str(raw_sid).strip():
+                req_sid = store.sanitize_swarm_id(str(raw_sid))
+                if req_sid and req_sid != identity.swarm_id:
+                    raise PermissionError("Scoped capability token cannot access another swarm")
+            return identity.swarm_id, None
+
+        bdir_path: Path | None = None
+        if raw_bdir and str(raw_bdir).strip():
+            safe_bdir = store.normalize_local_path(str(raw_bdir))
+            if not safe_bdir:
+                raise PermissionError("Unsafe board_dir rejected")
+            bdir_path = Path(safe_bdir)
+            if not store.is_path_within(bdir_path, [manager.store.state_dir]):
+                raise PermissionError("board_dir must be within state_dir")
+
         if raw_sid and str(raw_sid).strip():
             sid = store.sanitize_swarm_id(str(raw_sid)) or "default"
         elif raw_conv and str(raw_conv).strip():
@@ -3130,27 +2627,105 @@ def create_a2a_app(
             sid = store.sanitize_swarm_id(os.environ.get("HERMES_A2A_SWARM_ID")) or "default"
         return sid, bdir_path
 
-    async def internal_board_claim(request: Request) -> Response:
-        if (denied := _check_loopback_internal_auth(request, manager)) is not None:
+    async def _reject_if_member_killed(sid: str, member_name: str | None) -> Response | None:
+        clean = str(member_name or "").strip().lstrip("@")
+        if not clean:
+            return None
+        killed = await asyncio.to_thread(manager.store.db.is_member_killed, sid, clean)
+        if killed:
+            return JSONResponse({"error": f"Member '{clean}' is killed"}, status_code=403)
+        return None
+
+    async def internal_board_post(request: Request) -> Response:
+        identity, denied = _check_internal_auth(request, manager, effective_bearer)
+        if denied is not None:
             return denied
+        assert identity is not None
+        manager._ensure_host_loop(asyncio.get_running_loop())
+        body, err_resp = await _read_json_body(request)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+
+        summary = str(body.get("summary") or "").strip()
+        if not summary:
+            return JSONResponse({"error": "summary is required"}, status_code=400)
+
+        try:
+            sid, bdir_path = await _resolve_internal_scope(identity, body)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+
+        if identity.is_scoped:
+            eff_sender = identity.member_name
+            eff_role: str | None = identity.role
+        else:
+            eff_sender = str(body.get("sender") or body.get("agent") or "worker")
+            eff_role = body.get("senderRole") or body.get("sender_role")
+
+        if (k_resp := await _reject_if_member_killed(sid, eff_sender)) is not None:
+            return k_resp
+
+        raw_kind = str(body.get("kind") or body.get("type") or models.MessageType.POST.value).strip().lower() or models.MessageType.POST.value
+        raw_control = body.get("control") if isinstance(body.get("control"), dict) else None
+        if identity.is_scoped and raw_control is not None:
+            return JSONResponse({"error": "Scoped workers cannot emit control messages"}, status_code=403)
+        try:
+            msg = await asyncio.to_thread(
+                manager.board_service.post_message,
+                sender=eff_sender,
+                summary=summary,
+                msg_type=raw_kind,
+                channel=str(body.get("channel") or "main"),
+                to=body.get("to") if isinstance(body.get("to"), list) else None,
+                details=str(body.get("details") or ""),
+                files=body.get("files") if isinstance(body.get("files"), list) else None,
+                reply_to=body.get("replyTo") or body.get("reply_to"),
+                thread_id=body.get("threadId") or body.get("thread_id"),
+                task_id=body.get("taskId") or body.get("task_id"),
+                context_id=body.get("contextId") or body.get("context_id"),
+                sender_role=eff_role,
+                control=raw_control,
+                swarm_id=sid,
+                board_dir=bdir_path,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        return JSONResponse(msg)
+
+    async def internal_board_claim(request: Request) -> Response:
+        identity, denied = _check_internal_auth(request, manager, effective_bearer)
+        if denied is not None:
+            return denied
+        assert identity is not None
         manager._ensure_host_loop(asyncio.get_running_loop())
         body, err_resp = await _read_json_body(request)
         if err_resp is not None:
             return err_resp
         assert body is not None
         try:
-            sid, bdir_path = await _resolve_internal_swarm_id(body)
+            sid, bdir_path = await _resolve_internal_scope(identity, body)
         except PermissionError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
+
+        eff_holder = identity.member_name if identity.is_scoped else str(body.get("agent") or body.get("holder") or "worker")
+        if (k_resp := await _reject_if_member_killed(sid, eff_holder)) is not None:
+            return k_resp
+        force_req = bool(body.get("force", False))
+        if identity.is_scoped and force_req:
+            return JSONResponse({"error": "Scoped workers cannot force-takeover active claims"}, status_code=403)
+
         try:
             res = await asyncio.to_thread(
                 manager.board_service.claim_scope,
                 scope=str(body.get("scope") or ""),
-                holder=str(body.get("agent") or body.get("holder") or "worker"),
+                holder=eff_holder,
                 notes=str(body.get("notes") or ""),
                 task_id=body.get("task_id") or body.get("taskId"),
                 worktree_path=body.get("worktree_path") or body.get("worktreePath"),
-                force=bool(body.get("force", False)),
+                force=force_req,
                 swarm_id=sid,
                 board_dir=bdir_path,
             )
@@ -3164,39 +2739,56 @@ def create_a2a_app(
             return JSONResponse({"error": str(exc)}, status_code=403)
 
     async def internal_board_release(request: Request) -> Response:
-        if (denied := _check_loopback_internal_auth(request, manager)) is not None:
+        identity, denied = _check_internal_auth(request, manager, effective_bearer)
+        if denied is not None:
             return denied
+        assert identity is not None
         manager._ensure_host_loop(asyncio.get_running_loop())
         body, err_resp = await _read_json_body(request)
         if err_resp is not None:
             return err_resp
         assert body is not None
         try:
-            sid, bdir_path = await _resolve_internal_swarm_id(body)
+            sid, bdir_path = await _resolve_internal_scope(identity, body)
         except PermissionError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
-        res = await asyncio.to_thread(
-            manager.board_service.release_scope,
-            scope=body.get("scope"),
-            holder=body.get("agent") or body.get("holder"),
-            swarm_id=sid,
-            board_dir=bdir_path,
-        )
-        claims = await asyncio.to_thread(manager.board_service.list_claims, swarm_id=sid, board_dir=bdir_path)
-        return JSONResponse({"ok": True, "claims": claims, **res})
+
+        eff_holder = identity.member_name if identity.is_scoped else str(body.get("agent") or body.get("holder") or "").strip()
+        if not eff_holder:
+            return JSONResponse({"error": "holder (or agent) is required to release a scope"}, status_code=400)
+        if (k_resp := await _reject_if_member_killed(sid, eff_holder)) is not None:
+            return k_resp
+        try:
+            res = await asyncio.to_thread(
+                manager.board_service.release_scope,
+                scope=body.get("scope"),
+                holder=eff_holder,
+                swarm_id=sid,
+                board_dir=bdir_path,
+            )
+            claims = await asyncio.to_thread(manager.board_service.list_claims, swarm_id=sid, board_dir=bdir_path)
+            return JSONResponse({"ok": True, "claims": claims, **res})
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
     async def internal_board_channel(request: Request) -> Response:
-        if (denied := _check_loopback_internal_auth(request, manager)) is not None:
+        identity, denied = _check_internal_auth(request, manager, effective_bearer)
+        if denied is not None:
             return denied
+        assert identity is not None
         manager._ensure_host_loop(asyncio.get_running_loop())
         body, err_resp = await _read_json_body(request)
         if err_resp is not None:
             return err_resp
         assert body is not None
         try:
-            sid, bdir_path = await _resolve_internal_swarm_id(body)
+            sid, bdir_path = await _resolve_internal_scope(identity, body)
         except PermissionError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
+
+        eff_actor = identity.member_name if identity.is_scoped else str(body.get("agent") or body.get("actor") or "coordinator")
+        if (k_resp := await _reject_if_member_killed(sid, eff_actor)) is not None:
+            return k_resp
         try:
             res = await asyncio.to_thread(
                 manager.board_service.channel_action,
@@ -3205,7 +2797,7 @@ def create_a2a_app(
                 topic=str(body.get("topic") or ""),
                 description=str(body.get("description") or ""),
                 members=body.get("members") if isinstance(body.get("members"), list) else None,
-                actor=str(body.get("agent") or body.get("actor") or "coordinator"),
+                actor=eff_actor,
                 swarm_id=sid,
                 board_dir=bdir_path,
             )
@@ -3219,8 +2811,10 @@ def create_a2a_app(
             return JSONResponse({"error": str(exc)}, status_code=403)
 
     async def internal_board_read(request: Request) -> Response:
-        if (denied := _check_loopback_internal_auth(request, manager)) is not None:
+        identity, denied = _check_internal_auth(request, manager, effective_bearer)
+        if denied is not None:
             return denied
+        assert identity is not None
         manager._ensure_host_loop(asyncio.get_running_loop())
         if request.method == "POST":
             body, err_resp = await _read_json_body(request)
@@ -3236,34 +2830,17 @@ def create_a2a_app(
                 except ValueError:
                     return JSONResponse({"error": "Invalid seqs"}, status_code=400)
         try:
-            sid, bdir_path = await _resolve_internal_swarm_id(body)
+            sid, bdir_path = await _resolve_internal_scope(identity, body)
         except PermissionError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
+
+        eff_agent = identity.member_name if identity.is_scoped else (body.get("agent") or body.get("mark_read_by"))
+        eff_mark_read = identity.member_name if (identity.is_scoped and body.get("mark_read_by")) else body.get("mark_read_by")
+        if (k_resp := await _reject_if_member_killed(sid, eff_agent)) is not None:
+            return k_resp
+
         raw_status = body.get("status")
         is_status = raw_status is True or str(raw_status or "").strip().lower() in ("1", "true", "yes")
-        if bdir_path is None:
-            paths = manager.store.paths(sid)
-            exists_on_disk = await asyncio.to_thread(
-                lambda: paths.swarm_dir.is_dir() or paths.board_file.is_file() or paths.meta_file.is_file()
-            )
-            if not exists_on_disk:
-                if is_status:
-                    return JSONResponse({
-                        "ok": True,
-                        "swarmId": sid,
-                        "head": 0,
-                        "members": {},
-                        "channels": {},
-                        "claims": {},
-                    })
-                return JSONResponse({
-                    "ok": True,
-                    "swarmId": sid,
-                    "head": 0,
-                    "count": 0,
-                    "messages": [],
-                    "members": [],
-                })
         raw_since = body.get("since")
         try:
             since_val = int(raw_since) if raw_since is not None and str(raw_since).strip() != "" else None
@@ -3289,6 +2866,27 @@ def create_a2a_app(
             seqs_val = [int(x) for x in raw_seqs] if isinstance(raw_seqs, list) else None
         except (TypeError, ValueError):
             return JSONResponse({"error": "Invalid seqs"}, status_code=400)
+
+        if bdir_path is None:
+            exists = await asyncio.to_thread(manager.store.swarm_exists, sid)
+            if not exists:
+                if is_status:
+                    return JSONResponse({
+                        "ok": True,
+                        "swarmId": sid,
+                        "head": 0,
+                        "members": {},
+                        "channels": {},
+                        "claims": {},
+                    })
+                return JSONResponse({
+                    "ok": True,
+                    "swarmId": sid,
+                    "head": 0,
+                    "count": 0,
+                    "messages": [],
+                    "members": [],
+                })
         raw_search = body.get("search")
         search_val = str(raw_search) if raw_search is not None and str(raw_search).strip() else None
         res = await asyncio.to_thread(
@@ -3297,13 +2895,13 @@ def create_a2a_app(
             since=since_val,
             seqs=seqs_val,
             status=is_status,
-            agent=body.get("agent"),
+            agent=eff_agent,
             channel=body.get("channel"),
             mention=body.get("mention"),
             sender=body.get("sender"),
             msg_type=body.get("kind") or body.get("type"),
             limit=limit_val,
-            mark_read_by=body.get("mark_read_by"),
+            mark_read_by=eff_mark_read,
             include_archive=is_inc_arch,
             before_seq=before_val,
             search=search_val,
@@ -3312,65 +2910,164 @@ def create_a2a_app(
         )
         return JSONResponse({"ok": True, **res})
 
-    async def internal_wake_swarms(request: Request) -> Response:
-        if (denied := _check_loopback_wake_auth(request, bearer_token, manager)) is not None:
+    async def internal_deliveries_wait(request: Request) -> Response:
+        """Zero-zombie reactive wakeup long-poll (`GET /internal/deliveries/wait?swarm=&member=&since=&timeout=`)."""
+        identity, denied = _check_internal_auth(request, manager, effective_bearer)
+        if denied is not None:
             return denied
+        assert identity is not None
         manager._ensure_host_loop(asyncio.get_running_loop())
-        swarms = await asyncio.to_thread(manager.list_active_wake_swarms)
-        return JSONResponse({"swarms": swarms})
+        qp = request.query_params
+        body = dict(qp)
+        try:
+            sid, _ = await _resolve_internal_scope(identity, body)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
 
-    async def internal_wake_events(request: Request) -> Response:
-        if (denied := _check_loopback_wake_auth(request, bearer_token, manager)) is not None:
-            return denied
-        with _SSE_SUBSCRIBERS_LOCK:
-            if len(_ACTIVE_SSE_QUEUES) >= _MAX_SSE_SUBSCRIBERS:
-                return JSONResponse({"error": "Too many active SSE subscribers"}, status_code=503)
-        manager._ensure_host_loop(asyncio.get_running_loop())
-        since_map: dict[str, Any] = {}
-        if request.method == "POST":
-            body, err_resp = await _read_json_body(request)
-            if err_resp is not None:
-                return err_resp
-            assert body is not None
-            raw_sm = body.get("since_map") if body.get("since_map") is not None else body.get("sinceMap")
-            if raw_sm is not None:
-                if not isinstance(raw_sm, dict):
-                    return JSONResponse({"error": "since_map must be a JSON object"}, status_code=400)
-                since_map = raw_sm
-            if body.get("active_only"):
-                active_ids = set(await asyncio.to_thread(manager._active_swarm_ids))
-                since_map = {k: v for k, v in since_map.items() if store.sanitize_swarm_id(str(k)) in active_ids}
-        else:
-            raw_since_map = (
-                request.query_params.get("since_map")
-                or request.query_params.get("sinceMap")
-                or ""
-            ).strip()
-            if raw_since_map:
-                try:
-                    parsed = json.loads(raw_since_map)
-                    if not isinstance(parsed, dict):
-                        return JSONResponse({"error": "since_map must be a JSON object"}, status_code=400)
-                    since_map = parsed
-                except Exception:
-                    return JSONResponse({"error": "Invalid since_map JSON"}, status_code=400)
-        return StreamingResponse(
-            _sse_internal_wake_events_stream(manager, since_map=since_map),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        member_name = identity.member_name if identity.is_scoped else str(qp.get("member") or qp.get("agent") or "").strip()
+        if not member_name:
+            return JSONResponse({"error": "member is required"}, status_code=400)
+        if (k_resp := await _reject_if_member_killed(sid, member_name)) is not None:
+            return k_resp
+
+        try:
+            since_id = max(0, int(qp.get("since") or "0"))
+        except ValueError:
+            return JSONResponse({"error": "Invalid since"}, status_code=400)
+        try:
+            timeout_s = float(qp.get("timeout") or "30.0")
+            if not math.isfinite(timeout_s):
+                timeout_s = 30.0
+        except ValueError:
+            return JSONResponse({"error": "Invalid timeout"}, status_code=400)
+        ack_flag = str(qp.get("ack") or "").strip().lower() in ("1", "true", "yes")
+
+        res = await manager.store.db.wait_for_deliveries(
+            sid,
+            member_name,
+            since_delivery_id=since_id,
+            timeout_seconds=timeout_s,
+            ack=ack_flag,
         )
+        return JSONResponse(res)
 
-    return Starlette(
+    async def internal_deliveries_claim(request: Request) -> Response:
+        """Atomic delivery outbox claim (`pending -> leased` or `pending -> acked` when `ack=true` / `mode='steer'`)."""
+        identity, denied = _check_internal_auth(request, manager, effective_bearer)
+        if denied is not None:
+            return denied
+        assert identity is not None
+        manager._ensure_host_loop(asyncio.get_running_loop())
+        body, err_resp = await _read_json_body(request)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        try:
+            sid, _ = await _resolve_internal_scope(identity, body)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+
+        member_name = identity.member_name if identity.is_scoped else str(
+            body.get("member") or body.get("recipient") or body.get("agent") or ""
+        ).strip()
+        if not member_name:
+            return JSONResponse({"error": "member (or recipient) is required"}, status_code=400)
+        if (k_resp := await _reject_if_member_killed(sid, member_name)) is not None:
+            return k_resp
+
+        # Optional inline ack of previously leased delivery IDs
+        raw_ack_ids = body.get("ackIds") or body.get("ack_ids")
+        acked_count = 0
+        if isinstance(raw_ack_ids, list) and raw_ack_ids:
+            try:
+                ack_ids = [int(x) for x in raw_ack_ids]
+            except (TypeError, ValueError):
+                return JSONResponse({"error": "Invalid ackIds"}, status_code=400)
+            acked_count = await asyncio.to_thread(
+                manager.store.db.ack_deliveries,
+                sid,
+                member_name,
+                ack_ids,
+                lease_owner=str(body.get("leaseOwner") or body.get("lease_owner") or "") or None,
+            )
+            if bool(body.get("ackOnly") or body.get("ack_only")):
+                return JSONResponse({"ok": True, "swarmId": sid, "recipient": member_name, "acked": acked_count, "deliveries": []})
+
+        mode = str(body.get("mode") or "").strip().lower()
+        ack_immediate = bool(body.get("ack", False)) or mode == "steer"
+        lease_owner = str(body.get("leaseOwner") or body.get("lease_owner") or f"http:{member_name}").strip()
+        try:
+            lease_s = float(body.get("leaseSeconds") or body.get("lease_seconds") or 30.0)
+            limit_val = max(1, min(200, int(body.get("limit") or 50)))
+            since_id = max(0, int(body.get("since") or 0))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "Invalid claim parameters"}, status_code=400)
+
+        claimed = await asyncio.to_thread(
+            manager.store.db.claim_deliveries,
+            sid,
+            member_name,
+            lease_owner=lease_owner,
+            lease_seconds=lease_s,
+            limit=limit_val,
+            ack=ack_immediate,
+            since_delivery_id=since_id,
+        )
+        if claimed.get("reason") == "killed":
+            return JSONResponse({"error": f"Member '{member_name}' is killed"}, status_code=403)
+        if ack_immediate and claimed.get("deliveries"):
+            acked_seqs = {int(d.get("eventSeq") or 0) for d in claimed["deliveries"] if int(d.get("eventSeq") or 0) > 0}
+            if acked_seqs:
+                await asyncio.to_thread(
+                    manager.store.db.mark_messages_read,
+                    sid,
+                    member_name,
+                    selected_seqs=acked_seqs,
+                    advance_contiguous=False,
+                    min_last_read_seq=max(acked_seqs),
+                )
+        return JSONResponse({"ok": True, "acked": acked_count, **claimed})
+
+    async def internal_deliveries_ack(request: Request) -> Response:
+        identity, denied = _check_internal_auth(request, manager, effective_bearer)
+        if denied is not None:
+            return denied
+        assert identity is not None
+        body, err_resp = await _read_json_body(request)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        try:
+            sid, _ = await _resolve_internal_scope(identity, body)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+
+        member_name = identity.member_name if identity.is_scoped else str(
+            body.get("member") or body.get("recipient") or body.get("agent") or ""
+        ).strip()
+        if not member_name:
+            return JSONResponse({"error": "member (or recipient) is required"}, status_code=400)
+        if (k_resp := await _reject_if_member_killed(sid, member_name)) is not None:
+            return k_resp
+        raw_ids = body.get("deliveryIds") or body.get("delivery_ids") or body.get("ackIds") or []
+        if not isinstance(raw_ids, list):
+            return JSONResponse({"error": "deliveryIds must be a list"}, status_code=400)
+        try:
+            ids = [int(x) for x in raw_ids]
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "Invalid deliveryIds"}, status_code=400)
+        acked = await asyncio.to_thread(
+            manager.store.db.ack_deliveries,
+            sid,
+            member_name,
+            ids,
+            lease_owner=str(body.get("leaseOwner") or body.get("lease_owner") or "") or None,
+        )
+        return JSONResponse({"ok": True, "swarmId": sid, "recipient": member_name, "acked": acked})
+
+    app = Starlette(
         lifespan=lifespan,
         routes=[
-            Route("/.well-known/agent-card.json", agent_card, methods=["GET"]),
-            Route("/.well-known/agent.json", agent_card, methods=["GET"]),
-            Route("/", rpc_endpoint, methods=["POST"]),
-            Route("/v1/message:send", rest_send_message, methods=["POST"]),
-            Route("/v1/tasks", rest_list_tasks, methods=["GET"]),
-            Route("/v1/tasks/{task_id}:cancel", rest_cancel_task, methods=["POST"]),
-            Route("/v1/tasks/{task_id}:subscribe", rest_subscribe_task, methods=["GET"]),
-            Route("/v1/tasks/{task_id}", rest_get_task, methods=["GET"]),
             Route("/board", board_get, methods=["GET"]),
             Route("/board/events", board_events, methods=["GET"]),
             Route("/board/frame", board_frame, methods=["GET"]),
@@ -3378,6 +3075,7 @@ def create_a2a_app(
             Route("/board/member/history", board_member_history, methods=["GET"]),
             Route("/board/preload.js", board_preload_js, methods=["GET"]),
             Route("/board/api/swarm", board_get, methods=["GET"]),
+            Route("/board/api/swarm/raw", board_raw, methods=["GET"]),
             Route("/board/api/frame", board_frame, methods=["GET"]),
             Route("/board/api/raw", board_raw, methods=["GET"]),
             Route("/board/api/member/history", board_member_history, methods=["GET"]),
@@ -3389,10 +3087,13 @@ def create_a2a_app(
             Route("/internal/board/release", internal_board_release, methods=["POST"]),
             Route("/internal/board/channel", internal_board_channel, methods=["POST"]),
             Route("/internal/board/read", internal_board_read, methods=["GET", "POST"]),
-            Route("/internal/wake/swarms", internal_wake_swarms, methods=["GET"]),
-            Route("/internal/wake/events", internal_wake_events, methods=["GET", "POST"]),
+            Route("/internal/deliveries/wait", internal_deliveries_wait, methods=["GET"]),
+            Route("/internal/deliveries/claim", internal_deliveries_claim, methods=["POST"]),
+            Route("/internal/deliveries/ack", internal_deliveries_ack, methods=["POST"]),
         ],
     )
+    app.state.bearer_token = effective_bearer
+    return app
 
 
 def _bind_available_socket(host: str, port: int) -> tuple[socket.socket, int]:
@@ -3451,7 +3152,7 @@ def _bind_available_socket(host: str, port: int) -> tuple[socket.socket, int]:
 
 
 class EmbeddedA2AHttpController:
-    """Runs the A2A + Observer HTTP server in a background thread sharing one SwarmManager."""
+    """Runs the hardened Observer + Internal Delivery HTTP server with mandatory CSPRNG bearer auth."""
 
     def __init__(self, manager: runtime_mod.SwarmManager) -> None:
         self._manager = manager
@@ -3459,6 +3160,8 @@ class EmbeddedA2AHttpController:
         self._server: uvicorn.Server | None = None
         self._sock: socket.socket | None = None
         self.url: str | None = None
+        self.bearer_token: str | None = None
+        self.token_file: Path | None = None
         self._atexit_registered = False
 
     def is_running(self) -> bool:
@@ -3476,11 +3179,27 @@ class EmbeddedA2AHttpController:
             self._register_self()
             return self.url
 
-        token = os.environ.get("HERMES_A2A_HTTP_TOKEN") or None
-        if host not in ("127.0.0.1", "localhost", "::1") and not token:
+        env_tok = (os.environ.get("HERMES_A2A_HTTP_TOKEN") or "").strip()
+        if host not in ("127.0.0.1", "localhost", "::1") and not env_tok:
             raise ValueError("Refusing non-loopback bind without HERMES_A2A_HTTP_TOKEN set.")
 
-        self._manager.get_internal_token()
+        # Always generate/resolve a non-empty per-boot CSPRNG bearer token and secure internal_token file (0o600 / user-only ACL)
+        tok_file = self._manager.store.state_dir / "internal_token"
+        if env_tok:
+            token = env_tok
+            if not tok_file.is_file():
+                store.write_secret_file_atomic(tok_file, self._manager.get_internal_token())
+        else:
+            existing_tok = _read_token_file_plain(tok_file)
+            token = existing_tok or secrets.token_urlsafe(32)
+            store.write_secret_file_atomic(tok_file, token)
+            with self._manager._lock:
+                self._manager._internal_token = token
+                self._manager._internal_token_file = tok_file
+
+        self.bearer_token = token
+        self.token_file = tok_file
+
         sock, bound_port = _bind_available_socket(host, int(port))
         client_host = "127.0.0.1" if host in ("0.0.0.0", "") else ("::1" if host in ("::", "[::]") else host)
         host_fmt = f"[{client_host}]" if ":" in client_host and not client_host.startswith("[") else client_host
@@ -3523,6 +3242,8 @@ class EmbeddedA2AHttpController:
                 swarm_id=sid,
                 workspace=ws,
                 conversation_id=meta.get("primaryConversationId") or meta.get("coordinatorConversationId"),
+                conversation_ids=list(meta.get("conversationIds") or []),
+                token_file=self.token_file,
                 state_dir=self._manager._state_dir,
             )
         except Exception:

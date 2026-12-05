@@ -8,10 +8,10 @@
   },
   "restart_policy": "always",
   "display_name": "Hermes Swarm",
-  "description": "Read-only observer view of the Hermes Swarm board, roster, and @mention graph. agent_permissions.allows_user_interactions is true strictly for the backend app.sendMessage wakeup bridge.",
+  "description": "Read-only observer view of the Hermes Swarm board, roster, and @mention graph.",
   "has_web_ui": true,
   "agent_permissions": {
-    "allows_user_interactions": true
+    "allows_user_interactions": false
   },
   "ui_config": {
     "display_name": "Hermes Swarm",

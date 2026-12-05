@@ -41,10 +41,6 @@ def _hermes_home() -> Path:
     return store.default_hermes_home()
 
 
-def _peers_file() -> Path:
-    return store.get_state_dir() / "peers.json"
-
-
 def _read_yaml_safe(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
@@ -110,20 +106,6 @@ def list_profiles() -> list[str]:
             if entry.is_dir() and not entry.name.startswith("."):
                 profiles.append(entry.name)
     return profiles
-
-
-def load_custom_peers() -> dict[str, dict[str, Any]]:
-    pfile = _peers_file()
-    if not pfile.is_file():
-        return {}
-    data = store.read_json_safe(pfile, {})
-    return data if isinstance(data, dict) else {}
-
-
-def save_custom_peers(peers: dict[str, dict[str, Any]]) -> None:
-    pfile = _peers_file()
-    with store.atomic_file_lock(pfile.with_suffix(".lock")):
-        store.atomic_write_json(pfile, peers)
 
 
 def _sanitize_peers(raw_peers: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -283,7 +265,7 @@ def _build_static_catalog(profile: str = "default", *, workdir: str | None = Non
     project_skills_clean = sorted(project_skills - disabled_skills)
 
     config_a2a_peers = cfg.get("a2a_agents") if isinstance(cfg.get("a2a_agents"), dict) else {}
-    merged_peers = {**_sanitize_peers(config_a2a_peers), **_sanitize_peers(load_custom_peers())}
+    merged_peers = _sanitize_peers(config_a2a_peers)
 
     gw_a2a = (
         (cfg.get("gateway") or {}).get("platforms", {}).get("a2a", {})
@@ -416,28 +398,6 @@ async def discover_hermes_catalog(
     with _CACHE_LOCK:
         _CATALOG_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(catalog))
     return catalog
-
-
-def resolve_peer_raw(name_or_url: str, profile: str = "default") -> dict[str, Any] | None:
-    """Resolve raw peer config (including auth lookup) by peer name or URL."""
-    if name_or_url.startswith(("http://", "https://")):
-        return {"url": name_or_url.rstrip("/"), "timeout": 120}
-
-    custom = load_custom_peers()
-    if name_or_url in custom:
-        return custom[name_or_url]
-
-    cfg = _read_yaml_safe(resolve_profile_home(profile) / "config.yaml")
-    a2a_agents = cfg.get("a2a_agents") if isinstance(cfg.get("a2a_agents"), dict) else {}
-    if name_or_url in a2a_agents and isinstance(a2a_agents[name_or_url], dict):
-        return a2a_agents[name_or_url]
-
-    if name_or_url == "hermes-gateway-live":
-        gw_a2a = (cfg.get("gateway") or {}).get("platforms", {}).get("a2a", {})
-        port = int(((gw_a2a.get("extra") or {}).get("port") or 9900)) if isinstance(gw_a2a, dict) else 9900
-        return {"url": f"http://127.0.0.1:{port}", "timeout": 300}
-
-    return None
 
 
 async def run_hermes_cli(

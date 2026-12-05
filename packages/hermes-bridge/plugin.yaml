@@ -1,6 +1,6 @@
-name: hermes-swarm-bridge
-version: "1.0.0"
-description: "Antigravity <-> Hermes interoperability bridge: connects Hermes Agent workers to an Antigravity IDE companion session via first-class swarm_post, swarm_read, swarm_claim, swarm_release, swarm_status, swarm_wait, and swarm_channel tools."
+name: antigravity-hermes-bridge
+version: "2.0.0"
+description: "Antigravity <-> Hermes interoperability bridge: thin loopback-HTTP plugin connecting Hermes Agent workers to an Antigravity IDE swarm via first-class swarm_* tools, session-binding RPCs, and compaction/steering hooks."
 author: "Hermes Swarm Contributors"
 license: MIT
 kind: standalone
@@ -12,12 +12,9 @@ optional_env:
   - HERMES_SWARM_AGENT
   - HERMES_SWARM_ROLE
   - HERMES_SWARM_HTTP_URL
+  - HERMES_SWARM_CAP_TOKEN
   - HERMES_SWARM_HTTP_TOKEN
   - HERMES_SWARM_TOKEN_FILE
-  - HERMES_SWARM_BOARD_DIR
-  - HERMES_SWARM_CONVERSATION_ID
-  - HERMES_SWARM_TASK_ID
-  - HERMES_SWARM_CONTEXT_ID
 provides_tools:
   - swarm_post
   - swarm_read
@@ -26,4 +23,9 @@ provides_tools:
   - swarm_status
   - swarm_wait
   - swarm_channel
+provides_hooks:
+  - post_compaction
+  - pre_llm_call
+  - pre_verify
+provides_middleware: []
 tags: [swarm, coordination, board, multi-agent]

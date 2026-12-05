@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hermes-swarm-mcp"
-version = "1.0.0"
-description = "MCP server, A2A worker runtime, read-only session history reader, and live observer UI for Hermes Swarm."
+version = "2.0.0"
+description = "MCP server, worker runtime, SQLite WAL board store, read-only session history reader, and live observer HTTP/SSE API for Hermes Swarm."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -40,7 +40,6 @@ dev = [
 
 [project.scripts]
 hermes-swarm-mcp = "server:main"
-hermes-swarm-board = "board_cli:main"
 
 [project.urls]
 Homepage = "https://github.com/MAHDI-AQ/antigravity-hermes-bridge"
@@ -50,5 +49,4 @@ Issues = "https://github.com/MAHDI-AQ/antigravity-hermes-bridge/issues"
 [tool.hatch.build.targets.wheel]
 include = [
   "*.py",
-  "board_ui/**/*",
 ]

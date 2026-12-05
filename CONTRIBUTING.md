@@ -4,10 +4,10 @@ Thank you for helping improve Hermes Swarm! Both human contributors and AI codin
 
 ## Repository Layout
 
-- `packages/mcp-server/` — Python MCP server, HTTP/SSE observer API, A2A worker runtime, SQLite read-only session history reader, and browser `board_ui/`.
-- `packages/antigravity-plugin/` — Antigravity IDE plugin manifest, Web UI sidecar + wakeup bridge, standing rules, and skills.
-- `packages/hermes-bridge/` — Zero-dependency stdlib-only Hermes plugin exposing native `swarm_*` tools and lifecycle hooks.
-- `scripts/` — Cross-platform installer (`install.py`, `install.ps1`, `install.sh`), `doctor.py`, and `check_privacy.py`.
+- `packages/mcp-server/` — Python MCP server, SQLite WAL board store, HTTP/SSE observer & delivery API, worker runtime, and SQLite read-only session history reader.
+- `packages/antigravity-plugin/` — Antigravity IDE plugin manifest, read-only Web UI sidecar (`main.mjs` + bundled `ui/`), standing rules, and skills.
+- `packages/hermes-bridge/` — Zero-dependency stdlib-only Hermes plugin exposing native `swarm_*` tools, session-binding RPCs, and lifecycle hooks.
+- `scripts/` — Cross-platform installer (`install.py`, `install.ps1`, `install.sh`), `doctor.py`, `check_privacy.py`, and `prepare_hermes_catalog.py`.
 - `docs/` — Human and agent installation, architecture, configuration, and UI documentation.
 
 ## Development Setup
@@ -22,9 +22,11 @@ pip install -e ".[dev]"
 
 # 2. Run all verification gates from repo root
 python scripts/check_privacy.py
+python scripts/prepare_hermes_catalog.py --check-only --allow-missing-hermes
 python -m unittest discover -s packages/hermes-bridge/tests -p "test_*.py" -v
-python -m unittest discover -s packages/mcp-server/tests -p "test_hermes_a2a.py" -v
+python -m unittest discover -s packages/mcp-server/tests -p "test_*.py" -v
 node --test --test-timeout=30000 packages/mcp-server/tests/test_sidecar.mjs
+node --test --test-timeout=60000 packages/mcp-server/tests/test_observer_ui.mjs
 ```
 
 ## Pull Request Checklist

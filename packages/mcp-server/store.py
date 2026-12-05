@@ -1,8 +1,7 @@
-"""1:1 session-bound Swarm v2 filesystem store, atomic locking, session isolation, and server PID registry."""
+"""Unified SQLite-backed Swarm v2 store facade, pre-resolve path safety, and server PID registry."""
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
@@ -19,124 +18,78 @@ import threading
 import time
 from typing import Any, Iterator
 import uuid
-import weakref
 
+import db as db_mod
 import models
 
 _BASE_DIR = Path(__file__).resolve().parent
 _DRIVE_PATH_RE = re.compile(r"^([A-Za-z]):[\\/]?(.*)$")
-_SWARM_ID_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
-_CONV_RESOLVE_CACHE: dict[tuple[str, str], tuple[float, str | None]] = {}
-_CONV_RESOLVE_CACHE_LOCK = threading.Lock()
-_CONV_RESOLVE_TTL_S = 5.0
-_CONV_RESOLVE_NEG_TTL_S = 1.5
-_META_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int], dict[str, Any]]] = OrderedDict()
-_META_CACHE_LOCK = threading.Lock()
-_META_CACHE_MAX = 128
-_TEMP_SWEEP_LAST: dict[str, float] = {}
-_TEMP_SWEEP_LOCK = threading.Lock()
-_TEMP_SWEEP_INTERVAL_S = 30.0
+_LOG_STREAM_CLEAN_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+_MAX_SWARM_LOG_BYTES = 5 * 1024 * 1024
 
-
-class _LockBox:
-    """Weak-referenceable wrapper around a threading lock."""
-
-    __slots__ = ("lock", "__weakref__")
-
-    def __init__(self, *, reentrant: bool = False) -> None:
-        self.lock: threading.Lock | threading.RLock = threading.RLock() if reentrant else threading.Lock()
-
-
-_THREAD_LOCKS: weakref.WeakValueDictionary[str, _LockBox] = weakref.WeakValueDictionary()
-_SWARM_RLOCKS: weakref.WeakValueDictionary[str, _LockBox] = weakref.WeakValueDictionary()
-_SWARM_LOG_LOCKS: weakref.WeakValueDictionary[str, _LockBox] = weakref.WeakValueDictionary()
 _LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+_SWARM_RLOCKS: dict[str, threading.RLock] = {}
+_SWARM_LOG_LOCKS: dict[str, threading.RLock] = {}
+_REGISTRY_LOCK = threading.RLock()
+
+# Re-export canonical pre-resolve hardened path & ID helpers from db.py
+sanitize_swarm_id = db_mod.sanitize_swarm_id
+assert_safe_local_path = db_mod.assert_safe_local_path
+is_safe_local_path = db_mod.is_safe_local_path
+normalize_local_path = db_mod.safe_normalize_local_path
+paths_equal = db_mod.paths_equal
+is_path_within = db_mod.is_path_within
+write_secret_file_atomic = db_mod.write_secret_file_atomic
+get_db = db_mod.get_db
+SwarmDB = db_mod.SwarmDB
 
 
-def _acquire_lock_box(path: Path) -> _LockBox:
-    key = os.path.normcase(os.path.abspath(str(path)))
+def to_wsl_path(raw: str | None) -> str:
+    """Convert a safe Windows local path (or local file:// URI) to a WSL `/mnt/<drive>/...` path."""
+    if not raw:
+        return ""
+    norm = normalize_local_path(raw)
+    if not norm:
+        return ""
+    m = _DRIVE_PATH_RE.match(norm)
+    if m:
+        drive = m.group(1).lower()
+        rest = m.group(2).replace("\\", "/").lstrip("/")
+        return f"/mnt/{drive}/{rest}" if rest else f"/mnt/{drive}"
+    return norm.replace("\\", "/")
+
+
+def _get_bounded_lock(bucket: dict[str, threading.RLock], key: str) -> threading.RLock:
     with _LOCKS_GUARD:
-        box = _THREAD_LOCKS.get(key)
-        if box is None:
-            box = _LockBox(reentrant=False)
-            _THREAD_LOCKS[key] = box
-        return box
+        lock = bucket.get(key)
+        if lock is None:
+            if len(bucket) > 256:
+                bucket.clear()
+            lock = threading.RLock()
+            bucket[key] = lock
+        return lock
 
 
 def get_swarm_thread_lock(swarm_id: str) -> threading.RLock:
-    """Return a bounded weak-referenced RLock scoped to a single swarm's board file operations."""
+    """Return a strong-referenced per-swarm RLock."""
     sid = sanitize_swarm_id(swarm_id) or "default"
-    with _LOCKS_GUARD:
-        box = _SWARM_RLOCKS.get(sid)
-        if box is None:
-            box = _LockBox(reentrant=True)
-            _SWARM_RLOCKS[sid] = box
-        return box.lock  # type: ignore[return-value]
+    return _get_bounded_lock(_SWARM_RLOCKS, sid)
 
 
 def get_swarm_log_lock(swarm_id: str) -> threading.RLock:
-    """Return a dedicated bounded weak-referenced RLock for per-swarm JSONL log appends."""
+    """Return a strong-referenced per-swarm RLock dedicated to JSONL log appends."""
     sid = sanitize_swarm_id(swarm_id) or "default"
-    with _LOCKS_GUARD:
-        box = _SWARM_LOG_LOCKS.get(sid)
-        if box is None:
-            box = _LockBox(reentrant=True)
-            _SWARM_LOG_LOCKS[sid] = box
-        return box.lock  # type: ignore[return-value]
-
-
-normalize_local_path = models.normalize_local_path
-to_wsl_path = models.to_wsl_path
-
-
-def _norm_compare_key(raw: str | Path | None) -> str:
-    if not raw:
-        return ""
-    norm = normalize_local_path(str(raw))
-    if not norm:
-        return ""
-    if sys.platform == "win32" or _DRIVE_PATH_RE.match(norm):
-        return norm.replace("\\", "/").rstrip("/").lower()
-    return norm.rstrip("/") or "/"
-
-
-def paths_equal(a: str | Path | None, b: str | Path | None) -> bool:
-    """Compare two local paths with platform-appropriate normalization and case handling."""
-    ka = _norm_compare_key(a)
-    kb = _norm_compare_key(b)
-    return bool(ka and kb and ka == kb)
-
-
-def is_path_within(candidate: str | Path, allowed_roots: list[str | Path]) -> bool:
-    """Return True if `candidate` resolves inside one of `allowed_roots` (symlink-safe)."""
-    if not candidate or not allowed_roots:
-        return False
-    try:
-        cand_real = os.path.realpath(normalize_local_path(str(candidate)))
-    except OSError:
-        return False
-    cand_norm = os.path.normcase(cand_real)
-    for root in allowed_roots:
-        if not root:
-            continue
-        try:
-            root_real = os.path.realpath(normalize_local_path(str(root)))
-        except OSError:
-            continue
-        root_norm = os.path.normcase(root_real)
-        try:
-            if os.path.commonpath([cand_norm, root_norm]) == root_norm:
-                return True
-        except ValueError:
-            continue
-    return False
+    return _get_bounded_lock(_SWARM_LOG_LOCKS, sid)
 
 
 def get_state_dir() -> Path:
     """Resolve the dynamic root state directory (honors `HERMES_A2A_STATE_DIR` at call time)."""
     raw = os.environ.get("HERMES_A2A_STATE_DIR", "").strip()
     if raw:
-        return Path(normalize_local_path(raw))
+        norm = normalize_local_path(raw)
+        if norm:
+            return Path(norm)
     return _BASE_DIR / "state"
 
 
@@ -152,7 +105,9 @@ def default_hermes_home() -> Path:
     """Resolve the active Hermes home directory dynamically from env/platform conventions."""
     env_home = os.environ.get("HERMES_HOME", "").strip()
     if env_home:
-        return Path(normalize_local_path(env_home))
+        norm = normalize_local_path(env_home)
+        if norm:
+            return Path(norm)
     if sys.platform == "win32":
         local_app = os.environ.get("LOCALAPPDATA", "").strip()
         local_base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
@@ -170,7 +125,9 @@ def default_hermes_exe() -> Path:
     """Resolve the Hermes CLI executable dynamically without hardcoded user paths."""
     env_exe = os.environ.get("HERMES_EXE", "").strip()
     if env_exe:
-        return Path(normalize_local_path(env_exe))
+        norm = normalize_local_path(env_exe)
+        if norm:
+            return Path(norm)
     bin_name = "hermes.exe" if sys.platform == "win32" else "hermes"
     home_bin = default_hermes_home() / "bin" / bin_name
     if home_bin.is_file():
@@ -182,8 +139,6 @@ def default_hermes_exe() -> Path:
 
 
 if sys.platform == "win32":
-    import msvcrt
-
     _K32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _K32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _K32.OpenProcess.restype = wintypes.HANDLE
@@ -191,54 +146,10 @@ if sys.platform == "win32":
     _K32.GetExitCodeProcess.restype = wintypes.BOOL
     _K32.CloseHandle.argtypes = [wintypes.HANDLE]
     _K32.CloseHandle.restype = wintypes.BOOL
-    _K32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    _K32.CreateFileW.restype = wintypes.HANDLE
     _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 else:
     _K32 = None
     _INVALID_HANDLE_VALUE = -1
-
-
-def _read_text_shared(path: Path) -> str:
-    """Read UTF-8 text from `path`, using Windows shared-delete/write/read flags when available."""
-    if sys.platform == "win32" and _K32 is not None:
-        generic_read = 0x80000000
-        share_all = 0x00000001 | 0x00000002 | 0x00000004  # FILE_SHARE_READ | WRITE | DELETE
-        open_existing = 3
-        file_attr_normal = 0x80
-        handle = _K32.CreateFileW(
-            str(path),
-            generic_read,
-            share_all,
-            None,
-            open_existing,
-            file_attr_normal,
-            None,
-        )
-        if not handle or handle == _INVALID_HANDLE_VALUE:
-            err = ctypes.get_last_error()
-            if err in (2, 3):  # ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
-                raise FileNotFoundError(str(path))
-            if err == 5:  # ERROR_ACCESS_DENIED
-                raise PermissionError(f"Access denied reading {path}")
-            raise ctypes.WinError(err)
-        fd = -1
-        try:
-            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
-        except Exception:
-            _K32.CloseHandle(handle)
-            raise
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
-            return fh.read()
-    return path.read_text(encoding="utf-8", errors="replace")
 
 
 def pid_alive(pid: int) -> bool:
@@ -254,8 +165,7 @@ def pid_alive(pid: int) -> bool:
             return ctypes.get_last_error() == error_access_denied
         try:
             code = wintypes.DWORD()
-            ok = _K32.GetExitCodeProcess(handle, ctypes.byref(code))
-            if not ok:
+            if not _K32.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return False
             return code.value == still_active
         finally:
@@ -271,182 +181,46 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
-def _read_lock_holder(lock_path: Path) -> tuple[int | None, float | None, bool, str | None]:
-    try:
-        raw = _read_text_shared(lock_path).strip()
-        if raw.startswith("{"):
-            data = json.loads(raw)
-            if isinstance(data, dict):
-                pid_raw = data.get("pid")
-                ts_raw = data.get("ts")
-                released = bool(data.get("released", False))
-                token_raw = data.get("token")
-                pid_val = int(pid_raw) if pid_raw is not None else None
-                ts_val = float(ts_raw) if ts_raw is not None else None
-                token_val = str(token_raw) if token_raw is not None else None
-                return pid_val, ts_val, released, token_val
-    except Exception:
-        pass
-    try:
-        return None, lock_path.stat().st_mtime, False, None
-    except OSError:
-        return None, None, False, None
-
-
-def _unlink_with_retries(path: Path, attempts: int = 20) -> bool:
-    for i in range(attempts):
-        try:
-            path.unlink(missing_ok=True)
-            return True
-        except PermissionError:
-            time.sleep(min(0.05, 0.005 * (i + 1)))
-        except OSError:
-            return False
-    return not path.exists()
-
-
-def _reap_lock_file(lock_path: Path, expected_token: str | None) -> bool:
-    """Re-verify holder token and rename dead/stale/released lock aside before unlinking."""
-    _, _, _, cur_token = _read_lock_holder(lock_path)
-    if cur_token != expected_token:
-        return False
-    reap_path = lock_path.with_name(f"{lock_path.name}.reap.{uuid.uuid4().hex[:8]}")
-    try:
-        os.replace(str(lock_path), str(reap_path))
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    _unlink_with_retries(reap_path, attempts=4)
-    return True
-
-
 @contextmanager
 def atomic_file_lock(
     lock_path: Path | str,
     timeout: float = 5.0,
     stale_seconds: float = 30.0,
 ) -> Iterator[None]:
-    """Acquire an exclusive thread + O_CREAT|O_EXCL file lock with Windows unlink resilience."""
-    lpath = Path(lock_path)
-    lpath.parent.mkdir(parents=True, exist_ok=True)
-    wait_timeout = max(0.05, float(timeout))
-    deadline = time.monotonic() + wait_timeout
-    box = _acquire_lock_box(lpath)
-    if not box.lock.acquire(timeout=wait_timeout):
-        raise TimeoutError(f"Timed out after {timeout:.2f}s acquiring lock {lpath}")
-
-    acquired = False
-    lock_token = uuid.uuid4().hex
-    attempt = 0
+    """Transitional in-process thread lock for legacy JSON files (`tasks.json` until Wave 3; zero `.lock` files)."""
+    _ = stale_seconds
+    key = os.path.normcase(os.path.abspath(str(lock_path)))
+    lock = _get_bounded_lock(_PATH_LOCKS, key)
+    if not lock.acquire(timeout=max(0.05, float(timeout))):
+        raise TimeoutError(f"Timed out after {timeout:.2f}s acquiring lock {lock_path}")
     try:
-        while True:
-            try:
-                fd = os.open(str(lpath), os.O_CREAT | os.O_EXCL | os.O_RDWR)
-                try:
-                    payload = json.dumps({
-                        "pid": os.getpid(),
-                        "ts": time.time(),
-                        "token": lock_token,
-                        "released": False,
-                    }).encode("utf-8")
-                    os.write(fd, payload)
-                finally:
-                    os.close(fd)
-                acquired = True
-                break
-            except FileExistsError:
-                now_mono = time.monotonic()
-                pid_val, ts_val, released_flag, cur_token = _read_lock_holder(lpath)
-                if ts_val is None:
-                    try:
-                        ts_val = lpath.stat().st_mtime
-                    except OSError:
-                        ts_val = None
-
-                is_released = released_flag or pid_val == 0
-                is_dead_pid = pid_val is not None and pid_val > 0 and not pid_alive(pid_val)
-                is_stale = ts_val is not None and (time.time() - ts_val) > stale_seconds
-                if is_released or is_dead_pid or (is_stale and (pid_val is None or not pid_alive(pid_val))):
-                    if _reap_lock_file(lpath, cur_token):
-                        attempt = 0
-                        continue
-
-                if now_mono >= deadline:
-                    raise TimeoutError(f"Timed out after {timeout:.2f}s acquiring lock {lpath}")
-                remaining = deadline - now_mono
-                base_sleep = min(0.05, 0.003 * (1.4 ** min(attempt, 10)))
-                jittered = base_sleep * random.uniform(0.5, 1.5)
-                attempt += 1
-                time.sleep(min(remaining, max(0.002, jittered)))
-
         yield
     finally:
-        try:
-            if acquired:
-                _, _, _, on_disk_token = _read_lock_holder(lpath)
-                if on_disk_token == lock_token:
-                    removed = _unlink_with_retries(lpath, attempts=20)
-                    if not removed and lpath.exists():
-                        _, _, _, still_token = _read_lock_holder(lpath)
-                        if still_token == lock_token:
-                            try:
-                                lpath.write_text(
-                                    json.dumps({"pid": 0, "ts": 0.0, "token": lock_token, "released": True}),
-                                    encoding="utf-8",
-                                )
-                            except OSError:
-                                pass
-        finally:
-            box.lock.release()
-
-
-def _sweep_stale_temp_files(target: Path, max_age_seconds: float = 60.0) -> None:
-    """Best-effort cleanup of stale `*.tmp.*` and `*.reap.*` files older than `max_age_seconds`."""
-    now_m = time.monotonic()
-    sweep_key = f"{target.parent}|{target.name}"
-    with _TEMP_SWEEP_LOCK:
-        last_m = _TEMP_SWEEP_LAST.get(sweep_key)
-        if last_m is not None and (now_m - last_m) < _TEMP_SWEEP_INTERVAL_S:
-            return
-        if len(_TEMP_SWEEP_LAST) > 512:
-            _TEMP_SWEEP_LAST.clear()
-        _TEMP_SWEEP_LAST[sweep_key] = now_m
-    now = time.time()
-    prefixes = (f"{target.name}.tmp.", f"{target.name}.reap.")
-    try:
-        for entry in target.parent.iterdir():
-            name = entry.name
-            if not any(name.startswith(p) for p in prefixes):
-                continue
-            try:
-                st = entry.stat()
-                if (now - st.st_mtime) > max_age_seconds:
-                    entry.unlink(missing_ok=True)
-            except OSError:
-                pass
-    except OSError:
-        pass
+        lock.release()
 
 
 def atomic_write_json(path: Path | str, data: Any) -> None:
-    """Atomically write JSON via unique temp file and `os.replace` with transient Windows retries."""
+    """Atomically write JSON with `fsync()` before `os.replace`."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    _sweep_stale_temp_files(target)
-    tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-    encoded = json.dumps(data, indent=2, ensure_ascii=False)
-    tmp.write_text(encoded, encoding="utf-8")
+    tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    encoded = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
     last_exc: Exception | None = None
     try:
+        with tmp.open("wb") as fh:
+            fh.write(encoded)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         for attempt in range(16):
             try:
                 os.replace(str(tmp), str(target))
                 return
             except (PermissionError, OSError) as exc:
                 last_exc = exc
-                delay = min(0.25, 0.008 * (1.4 ** attempt)) * random.uniform(0.7, 1.3)
-                time.sleep(delay)
+                time.sleep(min(0.15, 0.006 * (1.35 ** attempt)) * random.uniform(0.7, 1.3))
         if last_exc is not None:
             raise last_exc
     finally:
@@ -463,36 +237,24 @@ def read_json_safe(
     *,
     raise_on_error: bool = False,
 ) -> Any:
-    """Read JSON from disk safely with shared-read flags and brief retry across concurrent replace."""
+    """Read JSON from disk with brief retry across concurrent replace."""
     target = Path(path)
     if not target.is_file():
         return default
     last_exc: Exception | None = None
-    for attempt in range(8):
+    for attempt in range(6):
         try:
-            raw = _read_text_shared(target)
+            raw = target.read_text(encoding="utf-8", errors="replace")
             return json.loads(raw)
         except FileNotFoundError:
             return default
         except (OSError, ValueError) as exc:
             last_exc = exc
-            if attempt < 7:
-                time.sleep(min(0.05, 0.008 * (attempt + 1)) * random.uniform(0.7, 1.3))
+            if attempt < 5:
+                time.sleep(min(0.04, 0.006 * (attempt + 1)))
     if raise_on_error and last_exc is not None:
         raise last_exc
     return default
-
-
-def sanitize_swarm_id(raw: str | None) -> str:
-    """Sanitize a swarm identifier to lowercase `[a-z0-9_-]`."""
-    if not raw:
-        return ""
-    cleaned = _SWARM_ID_CLEAN_RE.sub("-", str(raw).strip().lower()).strip("-")
-    return cleaned[:64].strip("-")
-
-
-def _workspace_hash_key(norm_ws: str) -> str:
-    return _norm_compare_key(norm_ws)
 
 
 def derive_swarm_id(
@@ -505,20 +267,17 @@ def derive_swarm_id(
     conv_slug = sanitize_swarm_id(conversation_id)
     if conv_slug:
         return conv_slug
-
     explicit = sanitize_swarm_id(swarm_id)
     if explicit:
         return explicit
-
     raw_ws = workspace if workspace is not None else workspace_path
     if raw_ws and str(raw_ws).strip():
         norm = normalize_local_path(raw_ws)
         if norm:
-            hkey = _workspace_hash_key(norm)
+            hkey = db_mod._norm_compare_key(norm)
             leaf = sanitize_swarm_id(Path(norm).name)[:24] or "workspace"
             digest = hashlib.sha1(hkey.encode("utf-8")).hexdigest()[:8]
             return f"ws-{leaf}-{digest}"
-
     return "default"
 
 
@@ -529,19 +288,11 @@ class SwarmPaths:
     swarm_id: str
     swarm_dir: Path
     meta_file: Path
-    meta_lock: Path
     tasks_file: Path
     tasks_lock: Path
-    archive_file: Path
-    archive_lock: Path
     board_file: Path
-    board_lock: Path
     frames_dir: Path
     logs_dir: Path
-
-
-_MAX_SWARM_LOG_BYTES = 5 * 1024 * 1024
-_LOG_STREAM_CLEAN_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 
 def resolve_swarm_paths(
@@ -560,13 +311,9 @@ def resolve_swarm_paths(
         swarm_id=sid,
         swarm_dir=sdir,
         meta_file=sdir / "meta.json",
-        meta_lock=sdir / "meta.lock",
         tasks_file=sdir / "tasks.json",
         tasks_lock=sdir / "tasks.lock",
-        archive_file=sdir / "tasks_archive.json",
-        archive_lock=sdir / "tasks_archive.lock",
         board_file=sdir / "board.json",
-        board_lock=sdir / "board.lock",
         frames_dir=sdir / "frames",
         logs_dir=sdir / "logs",
     )
@@ -597,8 +344,7 @@ def append_swarm_log(
             paths.logs_dir.mkdir(parents=True, exist_ok=True)
             try:
                 if log_file.is_file() and log_file.stat().st_size >= limit:
-                    rotated = log_file.with_name(f"{safe_stream}.jsonl.1")
-                    os.replace(log_file, rotated)
+                    os.replace(log_file, log_file.with_name(f"{safe_stream}.jsonl.1"))
             except OSError:
                 pass
             with log_file.open("a", encoding="utf-8") as fh:
@@ -609,26 +355,22 @@ def append_swarm_log(
 
 
 def migrate_meta_v1_to_v2(raw: dict[str, Any] | None, swarm_id: str) -> dict[str, Any]:
-    """Normalize a v1 or partial `meta.json` record into the canonical v2 schema without mutating disk."""
+    """Normalize a v1 or partial meta record into the canonical v2 schema in memory."""
     base = models.default_swarm_meta(swarm_id)
     if not isinstance(raw, dict):
         return base
-
     ws_raw = raw.get("workspace") or raw.get("workspacePath")
     norm_ws = normalize_local_path(str(ws_raw)) if ws_raw else None
     primary_cid = raw.get("primaryConversationId") or raw.get("conversationId")
     coord_cid = raw.get("coordinatorConversationId")
-
     conv_ids: list[str] = []
     for item in [*(raw.get("conversationIds") or []), primary_cid, coord_cid]:
         clean = str(item or "").strip()
         if clean and clean not in conv_ids:
             conv_ids.append(clean)
-
     title = str(raw.get("title") or "").strip()
     if not title:
         title = Path(norm_ws).name if norm_ws else ("Default Swarm" if swarm_id == "default" else swarm_id)
-
     return {
         "schemaVersion": models.SCHEMA_VERSION,
         "swarmId": swarm_id,
@@ -648,15 +390,13 @@ def migrate_meta_v1_to_v2(raw: dict[str, Any] | None, swarm_id: str) -> dict[str
 
 
 def migrate_board_v1_to_v2(raw: dict[str, Any] | None, swarm_id: str) -> dict[str, Any]:
-    """Normalize a v1 or partial `board.json` payload into the canonical v2 schema in memory."""
+    """Normalize a v1 or partial board payload into the canonical v2 schema in memory (preserving IDE roles)."""
     base = models.default_board_state(swarm_id)
     if not isinstance(raw, dict):
         return base
-
     base["title"] = str(raw.get("title") or base["title"])
     base["goal"] = str(raw.get("goal") or "")
     base["mission"] = str(raw.get("mission") or "")
-
     if isinstance(raw.get("channels"), dict):
         for ch_key, ch_val in raw["channels"].items():
             norm_ch = models.normalize_channel_name(str(ch_key))
@@ -673,7 +413,6 @@ def migrate_board_v1_to_v2(raw: dict[str, Any] | None, swarm_id: str) -> dict[st
                 if ch_val.get("updatedAt"):
                     rec["updatedAt"] = str(ch_val["updatedAt"])
                 base["channels"][norm_ch] = rec
-
     if isinstance(raw.get("members"), dict):
         for mname, mval in raw["members"].items():
             if not isinstance(mval, dict):
@@ -682,18 +421,15 @@ def migrate_board_v1_to_v2(raw: dict[str, Any] | None, swarm_id: str) -> dict[st
             if not name:
                 continue
             raw_role = str(mval.get("role") or (models.Role.COORDINATOR.value if name == "coordinator" else models.Role.WORKER.value))
-            role = models.normalize_role(raw_role, default=models.Role.WORKER.value)
-            tier = int(mval.get("tier") or (3 if role == models.Role.SUBAGENT.value else 2))
+            eff_runtime = str(mval.get("runtime") or ("antigravity" if raw_role.strip().lower() == models.Role.COORDINATOR.value else "hermes"))
+            role = models.normalize_member_role(raw_role, runtime=eff_runtime, default=models.Role.WORKER.value)
             raw_chs = mval.get("channels")
-            if raw_chs is None:
-                ch_list = None
-            else:
-                ch_list = ["*" if str(c).strip() == "*" else models.normalize_channel_name(str(c)) for c in raw_chs]
+            ch_list = None if raw_chs is None else ["*" if str(c).strip() == "*" else models.normalize_channel_name(str(c)) for c in raw_chs]
             member = models.new_board_member(
                 name,
                 role=role,
-                tier=tier,
-                runtime=str(mval.get("runtime") or ("antigravity" if role == models.Role.COORDINATOR.value else "hermes")),
+                tier=int(mval.get("tier") or (3 if role == models.Role.SUBAGENT.value else 2)),
+                runtime=eff_runtime,
                 state=str(mval.get("state") or models.MemberState.WAITING.value),
                 assignment=str(mval.get("assignment") or ""),
                 channels=ch_list,
@@ -714,15 +450,15 @@ def migrate_board_v1_to_v2(raw: dict[str, Any] | None, swarm_id: str) -> dict[st
                 killed=bool(mval.get("killed", False)),
                 subagents=list(mval.get("subagents") or []) if isinstance(mval.get("subagents"), list) else [],
             )
+            if mval.get("waiterId"):
+                member["waiterId"] = str(mval["waiterId"])
             if mval.get("lastHeartbeatAt"):
                 member["lastHeartbeatAt"] = str(mval["lastHeartbeatAt"])
             if mval.get("updatedAt"):
                 member["updatedAt"] = str(mval["updatedAt"])
             base["members"][name] = member
-
     if isinstance(raw.get("subagents"), dict):
         base["subagents"] = dict(raw["subagents"])
-
     if isinstance(raw.get("claims"), dict):
         clean_claims: dict[str, Any] = {}
         for scope_key, cval in raw["claims"].items():
@@ -742,46 +478,16 @@ def migrate_board_v1_to_v2(raw: dict[str, Any] | None, swarm_id: str) -> dict[st
                 rec["claimedAt"] = str(cval["claimedAt"])
             clean_claims[str(scope_key)] = rec
         base["claims"] = clean_claims
-
     if isinstance(raw.get("plan"), dict):
-        raw_plan = raw["plan"]
-        raw_tasks = raw_plan.get("tasks")
-        if isinstance(raw_tasks, dict):
-            tasks_out: dict[str, Any] | list[dict[str, Any]] = {
-                str(k).strip(): (dict(v) if isinstance(v, dict) else str(v))
-                for k, v in raw_tasks.items()
-                if str(k).strip()
-            }
-        elif isinstance(raw_tasks, list):
-            tasks_out = [dict(t) for t in raw_tasks if isinstance(t, dict)]
-        else:
-            tasks_out = []
-        plan_out: dict[str, Any] = {
-            "summary": str(raw_plan.get("summary") or ""),
-            "threads": [dict(t) for t in (raw_plan.get("threads") or []) if isinstance(t, dict)],
-            "tasks": tasks_out,
-            "updatedAt": str(raw_plan.get("updatedAt") or base["plan"]["updatedAt"]),
-        }
-        raw_goal = raw_plan.get("goal")
-        if isinstance(raw_goal, dict):
-            plan_out["goal"] = {
-                "title": str(raw_goal.get("title") or "").strip(),
-                "line": str(raw_goal.get("line") or "").strip(),
-            }
-        elif isinstance(raw_goal, str) and raw_goal.strip():
-            plan_out["goal"] = {"title": raw_goal.strip(), "line": ""}
-        base["plan"] = plan_out
-
+        base["plan"] = dict(raw["plan"])
     if isinstance(raw.get("pendingMentions"), dict):
         base["pendingMentions"] = {
             str(k): [dict(item) for item in v if isinstance(item, dict)]
             for k, v in raw["pendingMentions"].items()
             if isinstance(v, list)
         }
-
     if isinstance(raw.get("frames"), list):
         base["frames"] = [dict(f) for f in raw["frames"] if isinstance(f, dict)]
-
     raw_msgs = raw.get("messages")
     messages_out: list[dict[str, Any]] = []
     max_seq = 0
@@ -794,7 +500,6 @@ def migrate_board_v1_to_v2(raw: dict[str, Any] | None, swarm_id: str) -> dict[st
                 max_seq = seq_val
             ch = models.normalize_channel_name(item.get("channel"))
             raw_kind = item.get("kind")
-            raw_control = item.get("control")
             msg = models.new_board_message(
                 seq=seq_val,
                 sender=str(item.get("sender") or item.get("agent") or "worker"),
@@ -803,8 +508,8 @@ def migrate_board_v1_to_v2(raw: dict[str, Any] | None, swarm_id: str) -> dict[st
                 channels=item.get("channels") if isinstance(item.get("channels"), list) else [ch],
                 msg_type=models.normalize_message_type(item.get("type") or raw_kind),
                 kind=str(raw_kind).strip().lower() if raw_kind is not None and str(raw_kind).strip() else None,
-                control=dict(raw_control) if isinstance(raw_control, dict) else None,
-                sender_role=models.normalize_role(item.get("senderRole")),
+                control=dict(item["control"]) if isinstance(item.get("control"), dict) else None,
+                sender_role=models.normalize_member_role(item.get("senderRole"), runtime=None, default=models.Role.WORKER.value),
                 sender_tier=int(item.get("senderTier") or 2),
                 mentions=[str(m) for m in (item.get("mentions") or []) if str(m).strip()],
                 channel_mentions=[str(c) for c in (item.get("channelMentions") or []) if str(c).strip()],
@@ -825,45 +530,24 @@ def migrate_board_v1_to_v2(raw: dict[str, Any] | None, swarm_id: str) -> dict[st
             if item.get("updatedAt"):
                 msg["updatedAt"] = str(item["updatedAt"])
             messages_out.append(msg)
-
     base["messages"] = messages_out
-    next_seq_raw = int(raw.get("nextSeq") or (max_seq + 1))
-    base["nextSeq"] = max(next_seq_raw, max_seq + 1)
+    base["nextSeq"] = max(int(raw.get("nextSeq") or (max_seq + 1)), max_seq + 1)
     base["updatedAt"] = str(raw.get("updatedAt") or base["updatedAt"])
     return base
 
 
-def _clone_meta_dict(meta: dict[str, Any]) -> dict[str, Any]:
-    out = dict(meta)
-    out["conversationIds"] = list(meta.get("conversationIds") or [])
-    return out
+# ---------------------------------------------------------------------------
+# SQLite-Backed Swarm Store Operations
+# ---------------------------------------------------------------------------
+
+
+def _db_for(state_dir: Path | str | None = None) -> SwarmDB:
+    base = Path(normalize_local_path(str(state_dir))) if state_dir is not None else get_state_dir()
+    return get_db(base)
 
 
 def read_swarm_meta(swarm_id: str, *, state_dir: Path | None = None) -> dict[str, Any] | None:
-    paths = resolve_swarm_paths(swarm_id, state_dir=state_dir)
-    cache_key = str(paths.meta_file)
-    try:
-        st = paths.meta_file.stat()
-        sig = (int(st.st_mtime_ns), int(st.st_size), int(st.st_ctime_ns), int(getattr(st, "st_ino", 0)))
-    except OSError:
-        with _META_CACHE_LOCK:
-            _META_CACHE.pop(cache_key, None)
-        return None
-    with _META_CACHE_LOCK:
-        cached = _META_CACHE.get(cache_key)
-        if cached is not None and cached[0] == sig:
-            _META_CACHE.move_to_end(cache_key)
-            return _clone_meta_dict(cached[1])
-    data = read_json_safe(paths.meta_file, None)
-    if not isinstance(data, dict):
-        return None
-    migrated = migrate_meta_v1_to_v2(data, paths.swarm_id)
-    with _META_CACHE_LOCK:
-        _META_CACHE[cache_key] = (sig, _clone_meta_dict(migrated))
-        _META_CACHE.move_to_end(cache_key)
-        while len(_META_CACHE) > _META_CACHE_MAX:
-            _META_CACHE.popitem(last=False)
-    return migrated
+    return _db_for(state_dir).read_meta(swarm_id)
 
 
 def upsert_swarm_meta(
@@ -880,136 +564,137 @@ def upsert_swarm_meta(
     extra_conversation_ids: list[str] | None = None,
     project_id: str | None = None,
     archived: bool | None = None,
+    lifecycle: str | None = None,
     wake_seq: int | None = None,
     state_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Create or update a swarm's v2 `meta.json` atomically."""
-    paths = resolve_swarm_paths(swarm_id, state_dir=state_dir)
-    ts = models.now_iso()
-    ws_input = workspace if workspace is not None else workspace_path
-    primary_input = primary_conversation_id if primary_conversation_id is not None else conversation_id
-
-    with atomic_file_lock(paths.meta_lock):
-        existing = read_json_safe(paths.meta_file, None, raise_on_error=True)
-        meta = migrate_meta_v1_to_v2(existing, paths.swarm_id)
-
-        if ws_input is not None and str(ws_input).strip():
-            norm_ws = normalize_local_path(ws_input)
-            meta["workspace"] = norm_ws
-            if title is None and meta.get("title") in ("", paths.swarm_id, "Default Swarm"):
-                meta["title"] = Path(norm_ws).name or paths.swarm_id
-
-        if title is not None and str(title).strip():
-            meta["title"] = str(title).strip()
-
-        if goal is not None:
-            meta["goal"] = str(goal)
-        if mission is not None:
-            meta["mission"] = str(mission)
-
-        cids = [str(x) for x in (meta.get("conversationIds") or []) if str(x).strip()]
-        if primary_input is not None and str(primary_input).strip():
-            pcid = str(primary_input).strip()
-            meta["primaryConversationId"] = pcid
-            if pcid not in cids:
-                cids.append(pcid)
-
-        if coordinator_conversation_id is not None and str(coordinator_conversation_id).strip():
-            ccid = str(coordinator_conversation_id).strip()
-            meta["coordinatorConversationId"] = ccid
-            if ccid not in cids:
-                cids.append(ccid)
-
-        for extra_cid in extra_conversation_ids or []:
-            clean_extra = str(extra_cid or "").strip()
-            if clean_extra and clean_extra not in cids:
-                cids.append(clean_extra)
-
-        meta["conversationIds"] = cids
-
-        if project_id is not None and str(project_id).strip():
-            meta["projectId"] = str(project_id).strip()
-
-        if archived is not None:
-            meta["archived"] = bool(archived)
-
-        if wake_seq is not None:
-            meta["wakeSeq"] = max(int(meta.get("wakeSeq") or 0), int(wake_seq))
-        else:
-            meta["wakeSeq"] = max(0, int(meta.get("wakeSeq") or 0))
-
-        meta["schemaVersion"] = models.SCHEMA_VERSION
-        meta["swarmId"] = paths.swarm_id
-        meta["updatedAt"] = ts
-        if not meta.get("createdAt"):
-            meta["createdAt"] = ts
-        atomic_write_json(paths.meta_file, meta)
-        with _META_CACHE_LOCK:
-            _META_CACHE.pop(str(paths.meta_file), None)
-        with _CONV_RESOLVE_CACHE_LOCK:
-            _CONV_RESOLVE_CACHE.clear()
-        return meta
+    return _db_for(state_dir).upsert_meta(
+        swarm_id,
+        title=title,
+        goal=goal,
+        mission=mission,
+        workspace=workspace,
+        workspace_path=workspace_path,
+        primary_conversation_id=primary_conversation_id,
+        coordinator_conversation_id=coordinator_conversation_id,
+        conversation_id=conversation_id,
+        extra_conversation_ids=extra_conversation_ids,
+        project_id=project_id,
+        archived=archived,
+        lifecycle=lifecycle,
+        wake_seq=wake_seq,
+    )
 
 
 def read_board_raw(swarm_id: str, *, state_dir: Path | None = None) -> dict[str, Any]:
-    """Read and migrate `board.json` for `swarm_id` (returns default v2 state if absent)."""
-    paths = resolve_swarm_paths(swarm_id, state_dir=state_dir)
-    raw = read_json_safe(paths.board_file, None)
-    return migrate_board_v1_to_v2(raw, paths.swarm_id)
+    return _db_for(state_dir).read_board_dict(swarm_id)
 
 
 def write_board_raw(swarm_id: str, board: dict[str, Any], *, state_dir: Path | None = None) -> None:
-    """Atomically write v2 `board.json` under the swarm board lock."""
-    paths = resolve_swarm_paths(swarm_id, state_dir=state_dir)
-    with atomic_file_lock(paths.board_lock):
-        payload = migrate_board_v1_to_v2(board, paths.swarm_id)
-        payload["updatedAt"] = models.now_iso()
-        atomic_write_json(paths.board_file, payload)
+    _db_for(state_dir).write_board_dict(swarm_id, board)
 
 
 def archive_swarm(swarm_id: str, *, archived: bool = True, state_dir: Path | None = None) -> dict[str, Any]:
-    """Archive or unarchive a swarm."""
     sid = sanitize_swarm_id(swarm_id) or "default"
     if sid == "default" and archived:
         raise ValueError("Cannot archive the default swarm.")
-    paths = resolve_swarm_paths(sid, state_dir=state_dir)
-    if not paths.swarm_dir.is_dir() and not paths.meta_file.is_file():
+    db = _db_for(state_dir)
+    if not db.swarm_exists(sid):
         raise KeyError(f"Swarm '{sid}' not found.")
-    return upsert_swarm_meta(sid, archived=bool(archived), state_dir=state_dir)
+    return db.upsert_meta(sid, archived=bool(archived))
 
 
 def rename_swarm(swarm_id: str, title: str, *, state_dir: Path | None = None) -> dict[str, Any]:
-    """Rename an existing swarm."""
     sid = sanitize_swarm_id(swarm_id) or "default"
     clean_title = str(title or "").strip()
     if not clean_title:
         raise ValueError("Swarm title must be non-empty.")
-    paths = resolve_swarm_paths(sid, state_dir=state_dir)
-    if sid != "default" and not paths.swarm_dir.is_dir() and not paths.meta_file.is_file():
+    db = _db_for(state_dir)
+    if sid != "default" and not db.swarm_exists(sid):
         raise KeyError(f"Swarm '{sid}' not found.")
-    return upsert_swarm_meta(sid, title=clean_title, state_dir=state_dir)
+    return db.upsert_meta(sid, title=clean_title)
 
 
-def _iter_existing_swarm_metas(*, state_dir: Path | None = None) -> list[dict[str, Any]]:
-    swarms_dir = (state_dir / "swarms") if state_dir is not None else get_swarms_dir()
-    if not swarms_dir.is_dir():
-        return []
-    out: list[dict[str, Any]] = []
-    try:
-        for entry in sorted(swarms_dir.iterdir()):
-            if not entry.is_dir():
-                continue
-            sid = entry.name
-            meta = read_swarm_meta(sid, state_dir=state_dir) or models.default_swarm_meta(sid)
-            out.append(meta)
-    except OSError:
-        pass
-    return out
+def is_conversation_in_swarm(meta: dict[str, Any] | None, conversation_id: str | None) -> bool:
+    if not isinstance(meta, dict) or not conversation_id:
+        return False
+    clean = str(conversation_id).strip()
+    if not clean:
+        return False
+    for key in ("primaryConversationId", "coordinatorConversationId", "conversationId"):
+        if str(meta.get(key) or "").strip() == clean:
+            return True
+    return clean in [str(x).strip() for x in (meta.get("conversationIds") or [])]
 
 
-def _registry_paths(state_dir: Path | None = None) -> tuple[Path, Path]:
+def resolve_swarm_for_conversation(
+    conversation_id: str | None,
+    *,
+    state_dir: Path | str | None = None,
+    include_closed: bool = False,
+) -> str | None:
+    """O(1) SQLite conversation lookup (zero brain-dir scan or read-time mutation)."""
+    return _db_for(state_dir).resolve_swarm_for_conversation(conversation_id, include_closed=include_closed)
+
+
+def resolve_swarm_id(
+    *,
+    swarm_id: str | None = None,
+    conversation_id: str | None = None,
+    workspace: str | None = None,
+    workspace_path: str | None = None,
+    state_dir: Path | None = None,
+) -> str:
+    explicit = sanitize_swarm_id(swarm_id)
+    if explicit:
+        return explicit
+    clean_conv = str(conversation_id).strip() if conversation_id and str(conversation_id).strip() else None
+    if clean_conv:
+        matched = resolve_swarm_for_conversation(clean_conv, state_dir=state_dir)
+        if matched:
+            return matched
+        return derive_swarm_id(conversation_id=clean_conv)
+    raw_ws = workspace if workspace is not None else workspace_path
+    if raw_ws and str(raw_ws).strip():
+        norm_ws = normalize_local_path(raw_ws)
+        if norm_ws:
+            return derive_swarm_id(workspace=norm_ws)
+    env_sid = sanitize_swarm_id(os.environ.get("HERMES_A2A_SWARM_ID"))
+    if env_sid:
+        return env_sid
+    return "default"
+
+
+def resolve_scoped_swarms(
+    *,
+    conversation_id: str | None = None,
+    workspace: str | None = None,
+    swarm_id: str | None = None,
+    include_archived: bool = False,
+    state_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    metas = _db_for(state_dir).list_swarm_metas(include_archived=include_archived)
+    explicit = sanitize_swarm_id(swarm_id)
+    if explicit:
+        return [m for m in metas if sanitize_swarm_id(m.get("swarmId")) == explicit]
+    clean_conv = str(conversation_id).strip() if conversation_id and str(conversation_id).strip() else None
+    if clean_conv:
+        return [m for m in metas if is_conversation_in_swarm(m, clean_conv)]
+    if workspace and str(workspace).strip():
+        norm_ws = normalize_local_path(workspace)
+        if norm_ws:
+            return [m for m in metas if m.get("workspace") and paths_equal(str(m["workspace"]), norm_ws)]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Multi-Swarm-Aware Server PID Registry (`registry.json`, Zero `.lock` Files)
+# ---------------------------------------------------------------------------
+
+
+def _registry_file(state_dir: Path | None = None) -> Path:
     base = state_dir if state_dir is not None else get_state_dir()
-    return base / "registry.json", base / "registry.lock"
+    return base / "registry.json"
 
 
 def _prune_registry_unlocked(reg: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -1039,12 +724,11 @@ def _prune_registry_unlocked(reg: dict[str, Any]) -> tuple[dict[str, Any], bool]
 
 
 def get_registry(*, state_dir: Path | None = None) -> dict[str, Any]:
-    """Read `registry.json` and prune entries whose process PID is no longer alive."""
-    rfile, rlock = _registry_paths(state_dir)
+    rfile = _registry_file(state_dir)
     if not rfile.is_file():
         return {"servers": {}, "updatedAt": models.now_iso()}
-    with atomic_file_lock(rlock):
-        raw = read_json_safe(rfile, {}, raise_on_error=True)
+    with _REGISTRY_LOCK:
+        raw = read_json_safe(rfile, {})
         reg = dict(raw) if isinstance(raw, dict) else {}
         reg, changed = _prune_registry_unlocked(reg)
         if changed:
@@ -1060,29 +744,66 @@ def register_server_instance(
     workspace: str | None = None,
     workspace_path: str | None = None,
     conversation_id: str | None = None,
+    conversation_ids: list[str] | None = None,
+    token_file: str | Path | None = None,
     pid: int | None = None,
     state_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Register or update a live HTTP server entry in `registry.json`."""
+    """Register or merge a live HTTP server entry in `registry.json` (preserving sibling swarms on the same PID)."""
     proc_pid = int(pid or os.getpid())
     sid = sanitize_swarm_id(swarm_id) or "default"
     raw_ws = workspace if workspace is not None else workspace_path
     norm_ws = normalize_local_path(raw_ws) if raw_ws else None
     ts = models.now_iso()
-    rfile, rlock = _registry_paths(state_dir)
-    with atomic_file_lock(rlock):
-        raw = read_json_safe(rfile, {}, raise_on_error=True)
+    rfile = _registry_file(state_dir)
+    with _REGISTRY_LOCK:
+        raw = read_json_safe(rfile, {})
         reg = dict(raw) if isinstance(raw, dict) else {}
         reg, _ = _prune_registry_unlocked(reg)
-        entry = {
+        servers = reg.setdefault("servers", {})
+        prev = servers.get(str(proc_pid))
+        prev_dict = dict(prev) if isinstance(prev, dict) else {}
+
+        # Merge lists across swarms served by this same process so sibling swarms are never clobbered
+        sids: list[str] = []
+        for s_item in [*(prev_dict.get("swarmIds") or []), prev_dict.get("swarmId"), sid]:
+            sc = sanitize_swarm_id(str(s_item or ""))
+            if sc and sc not in sids:
+                sids.append(sc)
+
+        workspaces: list[str] = []
+        for w_item in [*(prev_dict.get("workspaces") or []), prev_dict.get("workspace"), norm_ws]:
+            wn = normalize_local_path(str(w_item or "")) if w_item else ""
+            if wn and not any(paths_equal(wn, ex) for ex in workspaces):
+                workspaces.append(wn)
+
+        cids: list[str] = []
+        for c_item in [
+            *(prev_dict.get("conversationIds") or []),
+            prev_dict.get("conversationId"),
+            conversation_id,
+            *(conversation_ids or []),
+        ]:
+            cc = str(c_item or "").strip()
+            if cc and cc not in cids:
+                cids.append(cc)
+
+        entry: dict[str, Any] = {
             "pid": proc_pid,
             "swarmId": sid,
-            "workspace": norm_ws,
-            "conversationId": str(conversation_id).strip() if conversation_id else None,
+            "swarmIds": sids,
+            "workspace": norm_ws or prev_dict.get("workspace"),
+            "workspaces": workspaces,
+            "conversationId": str(conversation_id).strip() if conversation_id else prev_dict.get("conversationId"),
+            "conversationIds": cids,
             "httpUrl": str(http_url).rstrip("/"),
             "updatedAt": ts,
         }
-        reg.setdefault("servers", {})[str(proc_pid)] = entry
+        if token_file:
+            entry["tokenFile"] = str(token_file)
+        elif prev_dict.get("tokenFile"):
+            entry["tokenFile"] = prev_dict["tokenFile"]
+        servers[str(proc_pid)] = entry
         reg["updatedAt"] = ts
         atomic_write_json(rfile, reg)
         return entry
@@ -1094,14 +815,13 @@ def unregister_server_instance(
     http_url: str | None = None,
     state_dir: Path | None = None,
 ) -> None:
-    """Remove this server instance from `registry.json` and prune dead PIDs."""
     proc_pid = str(int(pid or os.getpid()))
-    rfile, rlock = _registry_paths(state_dir)
+    rfile = _registry_file(state_dir)
     if not rfile.is_file():
         return
     try:
-        with atomic_file_lock(rlock, timeout=2.0):
-            raw = read_json_safe(rfile, {}, raise_on_error=True)
+        with _REGISTRY_LOCK:
+            raw = read_json_safe(rfile, {})
             if not isinstance(raw, dict):
                 return
             reg, changed = _prune_registry_unlocked(dict(raw))
@@ -1121,273 +841,6 @@ def unregister_server_instance(
         pass
 
 
-def is_conversation_in_swarm(meta: dict[str, Any] | None, conversation_id: str | None) -> bool:
-    """Return True if `conversation_id` belongs to `meta` (primary, coordinator, or conversationIds)."""
-    if not isinstance(meta, dict) or not conversation_id:
-        return False
-    clean = str(conversation_id).strip()
-    if not clean:
-        return False
-    if str(meta.get("primaryConversationId") or "").strip() == clean:
-        return True
-    if str(meta.get("coordinatorConversationId") or "").strip() == clean:
-        return True
-    if str(meta.get("conversationId") or "").strip() == clean:
-        return True
-    cids = [str(x).strip() for x in (meta.get("conversationIds") or [])]
-    return clean in cids
-
-
-_SAFE_CONV_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
-
-
-def _antigravity_brain_roots_for_store() -> list[Path]:
-    """Return existing Antigravity `brain` roots safely without importing `runtime`."""
-    candidates: list[Path] = []
-    app_data = (os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
-    if app_data:
-        app_brain = Path(normalize_local_path(app_data)) / "brain"
-        if app_brain.is_dir():
-            candidates.append(app_brain)
-            return candidates
-    exec_data = (os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR") or "").strip()
-    if exec_data:
-        cur = Path(normalize_local_path(exec_data))
-        for parent in [cur, *cur.parents]:
-            if parent.name == "sidecar_data":
-                bdir = parent.parent / "brain"
-                if bdir.is_dir():
-                    candidates.append(bdir)
-                break
-    gemini_root = Path.home() / ".gemini"
-    default_brain = gemini_root / "antigravity" / "brain"
-    if default_brain.is_dir():
-        candidates.append(default_brain)
-    if gemini_root.is_dir():
-        try:
-            for child in sorted(gemini_root.iterdir()):
-                if child.is_dir():
-                    cand = child / "brain"
-                    if cand.is_dir() and cand not in candidates:
-                        candidates.append(cand)
-        except OSError:
-            pass
-    return candidates
-
-
-def _is_subagent_in_brain(parent_cid: str | None, child_cid: str, brain_roots: list[Path]) -> bool:
-    clean_parent = str(parent_cid or "").strip()
-    if not clean_parent or not _SAFE_CONV_SEGMENT_RE.match(clean_parent):
-        return False
-    if not _SAFE_CONV_SEGMENT_RE.match(child_cid):
-        return False
-    for root in brain_roots:
-        sub_file = root / clean_parent / ".system_generated" / "subagents" / f"{child_cid}.json"
-        if is_path_within(sub_file, [root]) and sub_file.is_file():
-            return True
-    return False
-
-
-def resolve_swarm_for_conversation(
-    conversation_id: str | None,
-    *,
-    state_dir: Path | str | None = None,
-) -> str | None:
-    """Resolve the single swarm ID bound to `conversation_id` (strict 1:1; never falls back to workspace or other sessions)."""
-    clean_conv = str(conversation_id or "").strip()
-    if not clean_conv:
-        return None
-    sdir = Path(normalize_local_path(str(state_dir))) if state_dir is not None else None
-    conv_sid = sanitize_swarm_id(clean_conv)
-    swarms_dir = (sdir / "swarms") if sdir is not None else get_swarms_dir()
-    cache_key = (str(swarms_dir), clean_conv)
-    now_m = time.monotonic()
-    with _CONV_RESOLVE_CACHE_LOCK:
-        cached = _CONV_RESOLVE_CACHE.get(cache_key)
-        if cached is not None:
-            ttl = _CONV_RESOLVE_TTL_S if cached[1] is not None else _CONV_RESOLVE_NEG_TTL_S
-            if (now_m - cached[0]) < ttl:
-                return cached[1]
-    if not swarms_dir.is_dir():
-        return None
-
-    def _match_rank(meta: dict[str, Any]) -> int:
-        if str(meta.get("primaryConversationId") or "").strip() == clean_conv:
-            return 4
-        if str(meta.get("coordinatorConversationId") or "").strip() == clean_conv:
-            return 3
-        if conv_sid and sanitize_swarm_id(meta.get("swarmId")) == conv_sid:
-            return 2
-        if is_conversation_in_swarm(meta, clean_conv):
-            return 1
-        return 0
-
-    matches: list[tuple[int, str, str]] = []
-    active_metas: list[tuple[str, dict[str, Any]]] = []
-    try:
-        for entry in sorted(swarms_dir.iterdir()):
-            if not entry.is_dir():
-                continue
-            sid = sanitize_swarm_id(entry.name)
-            if not sid:
-                continue
-            paths = resolve_swarm_paths(sid, state_dir=sdir)
-            if not (paths.meta_file.is_file() or paths.board_file.is_file() or paths.tasks_file.is_file()):
-                continue
-            meta = read_swarm_meta(sid, state_dir=sdir) or models.default_swarm_meta(sid)
-            if meta.get("archived"):
-                continue
-            active_metas.append((sid, meta))
-            rank = _match_rank(meta)
-            if rank > 0:
-                matches.append((rank, str(meta.get("updatedAt") or ""), sid))
-    except OSError:
-        return None
-
-    if not matches and _SAFE_CONV_SEGMENT_RE.match(clean_conv):
-        brain_roots = _antigravity_brain_roots_for_store()
-        if brain_roots:
-            active_metas.sort(key=lambda pair: str(pair[1].get("updatedAt") or ""), reverse=True)
-            for sid, meta in active_metas:
-                prim_cid = str(meta.get("primaryConversationId") or "").strip() or None
-                coord_cid = str(meta.get("coordinatorConversationId") or "").strip() or None
-                if _is_subagent_in_brain(prim_cid, clean_conv, brain_roots):
-                    try:
-                        if not coord_cid:
-                            upsert_swarm_meta(sid, coordinator_conversation_id=clean_conv, state_dir=sdir)
-                        else:
-                            upsert_swarm_meta(sid, extra_conversation_ids=[clean_conv], state_dir=sdir)
-                    except OSError:
-                        pass
-                    with _CONV_RESOLVE_CACHE_LOCK:
-                        _CONV_RESOLVE_CACHE[cache_key] = (time.monotonic(), sid)
-                    return sid
-                parent_pool = [coord_cid] if coord_cid else []
-                for cid_item in meta.get("conversationIds") or []:
-                    c_str = str(cid_item or "").strip()
-                    if c_str and c_str != prim_cid and c_str not in parent_pool:
-                        parent_pool.append(c_str)
-                if any(_is_subagent_in_brain(p, clean_conv, brain_roots) for p in parent_pool):
-                    try:
-                        upsert_swarm_meta(sid, extra_conversation_ids=[clean_conv], state_dir=sdir)
-                    except OSError:
-                        pass
-                    with _CONV_RESOLVE_CACHE_LOCK:
-                        _CONV_RESOLVE_CACHE[cache_key] = (time.monotonic(), sid)
-                    return sid
-
-    if not matches:
-        with _CONV_RESOLVE_CACHE_LOCK:
-            _CONV_RESOLVE_CACHE[cache_key] = (time.monotonic(), None)
-        return None
-    matches.sort(key=lambda r: (r[0], r[1]), reverse=True)
-    res_sid = matches[0][2]
-    with _CONV_RESOLVE_CACHE_LOCK:
-        if len(_CONV_RESOLVE_CACHE) > 256:
-            _CONV_RESOLVE_CACHE.clear()
-        _CONV_RESOLVE_CACHE[cache_key] = (time.monotonic(), res_sid)
-    return res_sid
-
-
-def resolve_swarm_id(
-    *,
-    swarm_id: str | None = None,
-    conversation_id: str | None = None,
-    workspace: str | None = None,
-    workspace_path: str | None = None,
-    state_dir: Path | None = None,
-) -> str:
-    """Resolve swarm_id strictly: explicit swarm_id > conversation_id (1:1) > workspace > env > 'default'."""
-    explicit = sanitize_swarm_id(swarm_id)
-    if explicit:
-        return explicit
-
-    clean_conv = str(conversation_id).strip() if conversation_id and str(conversation_id).strip() else None
-    if clean_conv:
-        matched = resolve_swarm_for_conversation(clean_conv, state_dir=state_dir)
-        if matched:
-            return matched
-        return derive_swarm_id(conversation_id=clean_conv)
-
-    raw_ws = workspace if workspace is not None else workspace_path
-    if raw_ws and str(raw_ws).strip():
-        norm_ws = normalize_local_path(raw_ws)
-        if norm_ws:
-            return derive_swarm_id(workspace=norm_ws)
-
-    env_sid = sanitize_swarm_id(os.environ.get("HERMES_A2A_SWARM_ID"))
-    if env_sid:
-        return env_sid
-
-    return "default"
-
-
-def resolve_scoped_swarms(
-    *,
-    conversation_id: str | None = None,
-    workspace: str | None = None,
-    swarm_id: str | None = None,
-    include_archived: bool = False,
-    state_dir: Path | None = None,
-) -> list[dict[str, Any]]:
-    """Return ONLY swarms matching the caller's session/workspace/explicit scope (never leaks unrelated swarms)."""
-    metas = _iter_existing_swarm_metas(state_dir=state_dir)
-    if not include_archived:
-        metas = [m for m in metas if not m.get("archived")]
-
-    explicit = sanitize_swarm_id(swarm_id)
-    if explicit:
-        return [m for m in metas if sanitize_swarm_id(m.get("swarmId")) == explicit]
-
-    clean_conv = str(conversation_id).strip() if conversation_id and str(conversation_id).strip() else None
-    if clean_conv:
-        matched = [m for m in metas if is_conversation_in_swarm(m, clean_conv)]
-        if matched:
-            return matched
-
-    if workspace and str(workspace).strip():
-        norm_ws = normalize_local_path(workspace)
-        if norm_ws:
-            return [m for m in metas if m.get("workspace") and paths_equal(str(m["workspace"]), norm_ws)]
-
-    return []
-
-
-def _summarize_swarm_counts(
-    paths: SwarmPaths,
-    in_memory_tasks: list[dict[str, Any]] | None = None,
-) -> tuple[int, int, int, str]:
-    tasks_list: list[dict[str, Any]] = []
-    if in_memory_tasks is not None:
-        tasks_list = list(in_memory_tasks)
-    else:
-        raw_t = read_json_safe(paths.tasks_file, None)
-        if isinstance(raw_t, dict) and isinstance(raw_t.get("tasks"), dict):
-            tasks_list = [v for v in raw_t["tasks"].values() if isinstance(v, dict)]
-
-    active_count = 0
-    latest_ts = ""
-    for task in tasks_list:
-        st = ((task.get("status") or {}).get("state")) or ""
-        if st in models.ACTIVE_STATES or (st and st not in models.TERMINAL_STATES):
-            active_count += 1
-        ts = str(((task.get("status") or {}).get("timestamp")) or "")
-        if ts > latest_ts:
-            latest_ts = ts
-
-    raw_b = read_json_safe(paths.board_file, None)
-    msg_count = 0
-    if isinstance(raw_b, dict):
-        msgs = raw_b.get("messages")
-        if isinstance(msgs, list):
-            msg_count = len(msgs)
-        bts = str(raw_b.get("updatedAt") or "")
-        if bts > latest_ts:
-            latest_ts = bts
-
-    return active_count, len(tasks_list), msg_count, latest_ts
-
-
 def list_swarms(
     *,
     include_archived: bool = True,
@@ -1397,7 +850,7 @@ def list_swarms(
     workspace: str | None = None,
     state_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """List swarms with live task/message counts, optionally filtered to a session/workspace scope."""
+    db = _db_for(state_dir)
     reg = get_registry(state_dir=state_dir)
     servers = reg.get("servers") or {}
     live_by_swarm: dict[str, str] = {}
@@ -1406,24 +859,21 @@ def list_swarms(
         if not isinstance(srv, dict) or not srv.get("httpUrl"):
             continue
         url = str(srv["httpUrl"]).rstrip("/")
-        sid = sanitize_swarm_id(srv.get("swarmId")) or "default"
-        live_by_swarm.setdefault(sid, url)
+        for raw_s in [*(srv.get("swarmIds") or []), srv.get("swarmId")]:
+            sid_r = sanitize_swarm_id(str(raw_s or ""))
+            if sid_r:
+                live_by_swarm.setdefault(sid_r, url)
         if fallback_live_url is None:
             fallback_live_url = url
 
+    metas = db.list_swarm_metas(include_archived=include_archived)
+    metas_by_id = {str(m["swarmId"]): m for m in metas}
     swarm_ids: list[str] = ["default"]
-    swarms_dir = (state_dir / "swarms") if state_dir is not None else get_swarms_dir()
-    if swarms_dir.is_dir():
-        try:
-            for entry in sorted(swarms_dir.iterdir()):
-                if entry.is_dir():
-                    sid = sanitize_swarm_id(entry.name)
-                    if sid and sid not in swarm_ids:
-                        swarm_ids.append(sid)
-        except OSError:
-            pass
-    for sid in (runtime_tasks_by_swarm or {}).keys():
-        clean = sanitize_swarm_id(sid)
+    for sid_k in metas_by_id:
+        if sid_k not in swarm_ids:
+            swarm_ids.append(sid_k)
+    for sid_rt in (runtime_tasks_by_swarm or {}).keys():
+        clean = sanitize_swarm_id(sid_rt)
         if clean and clean not in swarm_ids:
             swarm_ids.append(clean)
 
@@ -1432,19 +882,25 @@ def list_swarms(
     norm_ws = normalize_local_path(workspace) if workspace and str(workspace).strip() else None
 
     for sid in swarm_ids:
-        paths = resolve_swarm_paths(sid, state_dir=state_dir)
-        meta = read_swarm_meta(sid, state_dir=state_dir) or models.default_swarm_meta(sid)
+        meta = metas_by_id.get(sid) or db.read_meta(sid) or models.default_swarm_meta(sid)
         if not include_archived and meta.get("archived"):
             continue
         if clean_conv and not is_conversation_in_swarm(meta, clean_conv):
-            if not (norm_ws and meta.get("workspace") and paths_equal(str(meta["workspace"]), norm_ws)):
-                continue
+            continue
         elif not clean_conv and norm_ws:
             if not (meta.get("workspace") and paths_equal(str(meta["workspace"]), norm_ws)):
                 continue
 
         in_mem = (runtime_tasks_by_swarm or {}).get(sid)
-        active_tasks, total_tasks, msg_count, latest_ts = _summarize_swarm_counts(paths, in_mem)
+        db_active, db_total, msg_count, latest_ts = db.summarize_counts(sid)
+        if in_mem is not None:
+            active_tasks = sum(
+                1 for t in in_mem
+                if ((t.get("status") or {}).get("state") or "") in models.ACTIVE_STATES
+            )
+            total_tasks = len(in_mem)
+        else:
+            active_tasks, total_tasks = db_active, db_total
         updated_at = max(str(meta.get("updatedAt") or ""), latest_ts) or str(meta.get("createdAt") or "")
         http_url = live_by_swarm.get(sid) or fallback_live_url
         items.append({
@@ -1460,6 +916,9 @@ def list_swarms(
             "createdAt": meta.get("createdAt"),
             "updatedAt": updated_at,
             "archived": bool(meta.get("archived", False)),
+            "closed": bool(meta.get("closed", False)),
+            "lifecycle": meta.get("lifecycle") or ("archived" if meta.get("archived") else "active"),
+            "revision": int(meta.get("revision") or 1),
             "activeTasks": active_tasks,
             "totalTasks": total_tasks,
             "messageCount": msg_count,
@@ -1482,7 +941,7 @@ def list_swarms(
 
 
 class SwarmStore:
-    """Object-oriented facade over v2 swarm metadata, board files, locks, and registry."""
+    """Object-oriented facade over the unified SQLite WAL `SwarmDB` and server registry."""
 
     def __init__(self, state_dir: Path | str | None = None) -> None:
         self._state_dir = Path(normalize_local_path(str(state_dir))) if state_dir else None
@@ -1491,26 +950,48 @@ class SwarmStore:
     def state_dir(self) -> Path:
         return self._state_dir if self._state_dir is not None else get_state_dir()
 
+    @property
+    def db(self) -> SwarmDB:
+        return get_db(self.state_dir)
+
     def paths(self, swarm_id: str = "default") -> SwarmPaths:
         return resolve_swarm_paths(swarm_id, state_dir=self.state_dir)
 
     def thread_lock(self, swarm_id: str = "default") -> threading.RLock:
         return get_swarm_thread_lock(swarm_id)
 
+    def swarm_exists(self, swarm_id: str) -> bool:
+        return self.db.swarm_exists(swarm_id)
+
+    def get_revision(self, swarm_id: str) -> tuple[int, str, str]:
+        return self.db.get_swarm_revision(swarm_id)
+
     def read_meta(self, swarm_id: str) -> dict[str, Any] | None:
-        return read_swarm_meta(swarm_id, state_dir=self.state_dir)
+        return self.db.read_meta(swarm_id)
 
     def upsert_meta(self, swarm_id: str, **kwargs: Any) -> dict[str, Any]:
-        return upsert_swarm_meta(swarm_id, state_dir=self.state_dir, **kwargs)
+        return self.db.upsert_meta(swarm_id, **kwargs)
 
     def read_board(self, swarm_id: str) -> dict[str, Any]:
-        return read_board_raw(swarm_id, state_dir=self.state_dir)
+        return self.db.read_board_dict(swarm_id)
 
     def write_board(self, swarm_id: str, board: dict[str, Any]) -> None:
-        write_board_raw(swarm_id, board, state_dir=self.state_dir)
+        self.db.write_board_dict(swarm_id, board)
 
-    def resolve_swarm_for_conversation(self, conversation_id: str | None) -> str | None:
-        return resolve_swarm_for_conversation(conversation_id, state_dir=self.state_dir)
+    def kill_member(self, swarm_id: str, name: str, **kwargs: Any) -> dict[str, Any]:
+        return self.db.kill_member(swarm_id, name, **kwargs)
+
+    def close_swarm(self, swarm_id: str) -> dict[str, Any]:
+        return self.db.close_swarm(swarm_id)
+
+    def mint_capability_token(self, swarm_id: str, member_name: str, role: str, signing_key: str) -> str:
+        return self.db.mint_member_capability_token(swarm_id, member_name, role, signing_key)
+
+    def verify_capability_token(self, token: str, signing_key: str) -> dict[str, Any] | None:
+        return self.db.verify_member_capability_token(token, signing_key)
+
+    def resolve_swarm_for_conversation(self, conversation_id: str | None, *, include_closed: bool = False) -> str | None:
+        return self.db.resolve_swarm_for_conversation(conversation_id, include_closed=include_closed)
 
     def resolve_swarm_id(self, **kwargs: Any) -> str:
         return resolve_swarm_id(state_dir=self.state_dir, **kwargs)
@@ -1528,32 +1009,7 @@ class SwarmStore:
         return rename_swarm(swarm_id, title, state_dir=self.state_dir)
 
     def allocate_wake_seq(self, swarm_id: str) -> int:
-        """Atomically increment and persist monotonic `wakeSeq` in `meta.json`."""
-        paths = self.paths(swarm_id)
-        with atomic_file_lock(paths.meta_lock):
-            existing = read_json_safe(paths.meta_file, None, raise_on_error=True)
-            meta = migrate_meta_v1_to_v2(existing, paths.swarm_id)
-            next_seq = max(0, int(meta.get("wakeSeq") or 0)) + 1
-            meta["wakeSeq"] = next_seq
-            meta["updatedAt"] = models.now_iso()
-            atomic_write_json(paths.meta_file, meta)
-            with _META_CACHE_LOCK:
-                _META_CACHE.pop(str(paths.meta_file), None)
-            return next_seq
+        return self.db.allocate_wake_seq(swarm_id)
 
     def persist_wake_seq(self, swarm_id: str, min_wake_seq: int) -> int:
-        """Atomically persist `wakeSeq >= min_wake_seq` in `meta.json` without losing monotonicity."""
-        target = max(0, int(min_wake_seq or 0))
-        paths = self.paths(swarm_id)
-        with atomic_file_lock(paths.meta_lock):
-            existing = read_json_safe(paths.meta_file, None, raise_on_error=True)
-            meta = migrate_meta_v1_to_v2(existing, paths.swarm_id)
-            cur_seq = max(0, int(meta.get("wakeSeq") or 0))
-            if target <= cur_seq:
-                return cur_seq
-            meta["wakeSeq"] = target
-            meta["updatedAt"] = models.now_iso()
-            atomic_write_json(paths.meta_file, meta)
-            with _META_CACHE_LOCK:
-                _META_CACHE.pop(str(paths.meta_file), None)
-            return target
+        return self.db.persist_wake_seq(swarm_id, min_wake_seq)

@@ -1,11 +1,9 @@
-"""Event-driven MentionRouter, 3-tier wakeup classifier, pending-mention replay, and 500ms disk watcher."""
+"""Transactional SQLite-outbox MentionRouter and 3-tier wakeup classifier (zero disk polling)."""
 
 from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-import os
-from pathlib import Path
 import re
 import threading
 import time
@@ -43,26 +41,14 @@ def _parse_sender_tier(raw: Any) -> int:
         return 2
 
 
-def classify_wake_event(msg: dict[str, Any]) -> str | None:
-    """Classify a board message into `coordinator_wake`, `primary_wake`, or `None`.
-
-    Strict 3-tier law:
-    - Tier-3 `subagent` records NEVER emit wake events.
-    - Tier-2 worker posts targeting `@coordinator`, `question`, `blocker`, `escalation`,
-      `handoff`, `handoff_ready`, `approval_request`, `[done]`, or `[stall]` emit
-      `coordinator_wake` ONLY (never `primary_wake`).
-    - Primary posts targeting `@coordinator` emit `coordinator_wake`.
-    - Coordinator posts targeting `@primary` or `kind="escalation"` emit `primary_wake`.
-    """
+def classify_wake_event(msg: dict[str, Any], board: dict[str, Any] | None = None) -> str | None:
+    """Classify a board message into `coordinator_wake`, `primary_wake`, or `None`."""
     if not isinstance(msg, dict) or isinstance(msg.get("control"), dict):
         return None
-    status = str(msg.get("status") or "open").strip().lower()
-    if status != "open":
+    if str(msg.get("status") or "open").strip().lower() != "open":
         return None
-
     sender_role = str(msg.get("senderRole") or "").strip().lower()
-    sender_tier = _parse_sender_tier(msg.get("senderTier"))
-    if sender_role == models.Role.SUBAGENT.value or sender_tier == 3:
+    if sender_role == models.Role.SUBAGENT.value or _parse_sender_tier(msg.get("senderTier")) == 3:
         return None
 
     sender = str(msg.get("sender") or "").strip().lower()
@@ -86,32 +72,30 @@ def classify_wake_event(msg: dict[str, Any]) -> str | None:
             mentions.add(inline.lower())
 
     if sender_role == models.Role.COORDINATOR.value or sender == models.Role.COORDINATOR.value:
-        if (
-            mtype == models.MessageType.ESCALATION.value
-            or raw_kind == models.MessageType.ESCALATION.value
-            or models.Role.PRIMARY.value in mentions
-        ):
+        if mtype == models.MessageType.ESCALATION.value or raw_kind == "escalation" or models.Role.PRIMARY.value in mentions:
             return "primary_wake"
         return None
-
     if sender_role == models.Role.PRIMARY.value or sender == models.Role.PRIMARY.value:
         if models.Role.COORDINATOR.value in mentions:
             return "coordinator_wake"
         return None
-
-    if (
-        models.Role.COORDINATOR.value in mentions
-        or raw_kind in _COORDINATOR_WAKE_RAW_KINDS
-        or mtype in _COORDINATOR_WAKE_TYPES
-    ):
+    if models.Role.COORDINATOR.value in mentions or raw_kind in _COORDINATOR_WAKE_RAW_KINDS or mtype in _COORDINATOR_WAKE_TYPES:
         return "coordinator_wake"
     if summary_low.startswith(("[done]", "[stall]")) or bool(_DONE_OR_STALL_RE.match(summary_raw)):
+        return "coordinator_wake"
+    if isinstance(board, dict) and board_mod.BoardService.message_matches_target(
+        board_mod.BoardService.__new__(board_mod.BoardService),
+        msg,
+        target=models.Role.COORDINATOR.value,
+        board=board,
+        mentions_only=True,
+    ):
         return "coordinator_wake"
     return None
 
 
 def resolve_worker_targets(msg: dict[str, Any], board: dict[str, Any]) -> list[str]:
-    """Resolve live Tier-2 worker member names addressed by `@peer`, `@#channel`, or `@all`."""
+    """Resolve live Tier-2 Hermes worker member names addressed by `@peer`, `@#channel`, or `@all`."""
     if not isinstance(msg, dict) or isinstance(msg.get("control"), dict):
         return []
     sender_role = str(msg.get("senderRole") or "").strip().lower()
@@ -120,7 +104,6 @@ def resolve_worker_targets(msg: dict[str, Any], board: dict[str, Any]) -> list[s
 
     sender_low = str(msg.get("sender") or "").strip().lower()
     members = board.get("members") if isinstance(board.get("members"), dict) else {}
-
     live_workers: list[tuple[str, dict[str, Any]]] = []
     for name, mem in members.items():
         if not isinstance(mem, dict):
@@ -135,27 +118,19 @@ def resolve_worker_targets(msg: dict[str, Any], board: dict[str, Any]) -> list[s
         if str(mem.get("runtime") or "hermes").lower() != "hermes":
             continue
         live_workers.append((name, mem))
-
     if not live_workers:
         return []
 
     raw_mentions = [str(x).strip().lstrip("@").lower() for x in (msg.get("mentions") or []) if str(x).strip()]
     if msg.get("mentions") is None:
-        raw_mentions = [
-            x.lower()
-            for x in board_mod.extract_mentions(str(msg.get("summary") or msg.get("text") or ""))
-        ]
+        raw_mentions = [x.lower() for x in board_mod.extract_mentions(str(msg.get("summary") or msg.get("text") or ""))]
     has_all = "all" in raw_mentions
     chan_mentions = [models.normalize_channel_name(c) for c in (msg.get("channelMentions") or [])]
     channels_map = board.get("channels") if isinstance(board.get("channels"), dict) else {}
-    active_chan_mentions: list[str] = []
-    for ch in chan_mentions:
-        if ch == models.DEFAULT_CHANNEL:
-            continue
-        rec = channels_map.get(ch)
-        if isinstance(rec, dict) and rec.get("archived"):
-            continue
-        active_chan_mentions.append(ch)
+    active_chan_mentions = [
+        ch for ch in chan_mentions
+        if ch != models.DEFAULT_CHANNEL and not (isinstance(channels_map.get(ch), dict) and channels_map[ch].get("archived"))
+    ]
 
     targets: list[str] = []
     seen_low: set[str] = set()
@@ -167,32 +142,35 @@ def resolve_worker_targets(msg: dict[str, Any], board: dict[str, Any]) -> list[s
         seen_low.add(wlow)
         targets.append(wname)
 
-    for wname, mem in live_workers:
-        wlow = wname.lower()
-        wrole = str(mem.get("role") or "").strip().lower()
-        is_observer = wrole in _OBSERVER_ROLES or bool(_OBSERVER_NAME_RE.match(wname))
-
-        # Direct @name or numbered group prefix (<prefix>-<digits>).
-        direct_hit = wlow in raw_mentions
-        if not direct_hit and "-" in wlow:
-            prefix, suffix = wlow.rsplit("-", 1)
-            if suffix.isdigit() and prefix in raw_mentions:
-                direct_hit = True
-        if direct_hit:
-            _add(wname)
+    # 1) Direct @mentions (and sharded prefixes) in explicit mention order first
+    for m_tok in raw_mentions:
+        if m_tok == "all":
             continue
+        for wname, _mem in live_workers:
+            wlow = wname.lower()
+            if wlow == m_tok:
+                _add(wname)
+            elif "-" in wlow:
+                prefix, suffix = wlow.rsplit("-", 1)
+                if suffix.isdigit() and prefix == m_tok:
+                    _add(wname)
 
-        # @all wakes task-execution workers (never narrator/monitor unless named directly).
-        if has_all and not is_observer:
-            _add(wname)
-            continue
-
-        # @#channel wakes members subscribed to that channel.
-        if active_chan_mentions:
-            eff_chs = board_mod.effective_member_channels(wrole, mem.get("channels"), wname)
-            if "*" in eff_chs or any(ch in eff_chs for ch in active_chan_mentions):
+    # 2) @all broadcasts to non-observer live workers
+    if has_all:
+        for wname, mem in live_workers:
+            wrole = str(mem.get("role") or "").strip().lower()
+            is_observer = wrole in _OBSERVER_ROLES or bool(_OBSERVER_NAME_RE.match(wname))
+            if not is_observer:
                 _add(wname)
 
+    # 3) @#channel mentions in channel mention order
+    if active_chan_mentions:
+        for ch_target in active_chan_mentions:
+            for wname, mem in live_workers:
+                wrole = str(mem.get("role") or "").strip().lower()
+                eff_chs = board_mod.effective_member_channels(wrole, mem.get("channels"), wname)
+                if "*" in eff_chs or ch_target in eff_chs:
+                    _add(wname)
     return targets
 
 
@@ -218,9 +196,7 @@ def format_wake_prompt(messages: list[dict[str, Any]], *, target_worker: str) ->
         lines.append("Act on this message in your workspace and post your update back to the Swarm Board.")
         return "\n".join(lines)
 
-    lines = [
-        f"[Batched Board @mention wakeup ({len(messages)} messages) for @{target_worker}]",
-    ]
+    lines = [f"[Batched Board @mention wakeup ({len(messages)} messages) for @{target_worker}]"]
     for m in messages:
         seq = m.get("seq")
         ch = board_mod.channel_display_name(m.get("channel"))
@@ -235,43 +211,8 @@ def format_wake_prompt(messages: list[dict[str, Any]], *, target_worker: str) ->
     return "\n".join(lines)
 
 
-def _find_member_record(board: dict[str, Any], target: str) -> dict[str, Any] | None:
-    members = board.get("members") if isinstance(board.get("members"), dict) else {}
-    exact = members.get(target)
-    if isinstance(exact, dict):
-        return exact
-    tlow = str(target or "").strip().lower()
-    for name, rec in members.items():
-        if name.lower() == tlow and isinstance(rec, dict):
-            return rec
-    return None
-
-
-def _is_member_killed(mem: dict[str, Any] | None) -> bool:
-    if not isinstance(mem, dict):
-        return False
-    return bool(mem.get("killed")) or str(mem.get("state") or "").strip().lower() == models.MemberState.KILLED.value
-
-
-def _filter_unread_for_member(
-    messages: list[dict[str, Any]],
-    board: dict[str, Any],
-    target: str,
-) -> list[dict[str, Any]]:
-    mem = _find_member_record(board, target)
-    if _is_member_killed(mem):
-        return []
-    last_read = int((mem or {}).get("lastReadSeq") or 0)
-    if last_read <= 0:
-        return list(messages)
-    return [
-        m for m in messages
-        if int(m.get("seq") or 0) == 0 or int(m.get("seq") or 0) > last_read
-    ]
-
-
 class MentionRouter:
-    """Routes board messages to SSE wakeups and Tier-2 Hermes workers with 500ms disk watching."""
+    """Transactional SQLite-outbox router with per-worker serialized dispatch and zero 500ms disk polling."""
 
     def __init__(
         self,
@@ -283,37 +224,34 @@ class MentionRouter:
         poll_interval: float = 0.5,
         debounce_seconds: float = 0.05,
     ) -> None:
+        _ = poll_interval
         self._board = board_service
         self._is_worker_busy = is_worker_busy
         self._wake_worker = wake_worker
         self._emit_event = emit_event
-        self._poll_interval = max(0.1, float(poll_interval))
         self._debounce_seconds = max(0.0, float(debounce_seconds))
 
-        self._last_processed_seq: dict[str, int] = {}
-        self._last_file_sigs: dict[str, tuple[int, int, int] | None] = {}
-        self._last_view_sigs: dict[str, tuple[int, int, int] | None] = {}
-        self._dispatched: OrderedDict[tuple[str, int, str], float] = OrderedDict()
+        self._state_lock = threading.Lock()
         self._pending_swarms_lock = threading.Lock()
         self._swarms_with_pending: set[str] = set()
-        self._seeded = False
-        self._watcher_task: asyncio.Task[None] | None = None
-        self._watcher_loop: asyncio.AbstractEventLoop | None = None
-        self._stop_event: asyncio.Event | None = None
+        self._dispatched: OrderedDict[tuple[str, int, str], float] = OrderedDict()
+        self._worker_locks: dict[tuple[int, str, str], asyncio.Lock] = {}
         self._debounce_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._debounce_buffers: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        self._lock = asyncio.Lock()
-        self._lock_loop: asyncio.AbstractEventLoop | None = None
+        self._watcher_task: asyncio.Task[None] | None = None
+        self._watcher_stop: asyncio.Event | None = None
 
-    def _ensure_lock(self) -> asyncio.Lock:
-        try:
-            cur_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return self._lock
-        if self._lock_loop is not cur_loop:
-            self._lock = asyncio.Lock()
-            self._lock_loop = cur_loop
-        return self._lock
+    def _get_worker_lock(self, swarm_id: str, worker_name: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        key = (id(loop), swarm_id, worker_name.strip().lower())
+        with self._state_lock:
+            lock = self._worker_locks.get(key)
+            if lock is None:
+                if len(self._worker_locks) > 512:
+                    self._worker_locks.clear()
+                lock = asyncio.Lock()
+                self._worker_locks[key] = lock
+            return lock
 
     def set_callbacks(
         self,
@@ -331,61 +269,44 @@ class MentionRouter:
 
     def _mark_dispatched(self, swarm_id: str, seq: int, target_low: str) -> None:
         key = (swarm_id, int(seq), target_low)
-        self._dispatched[key] = time.monotonic()
-        self._dispatched.move_to_end(key)
-        while len(self._dispatched) > _MAX_DEDUPE_ENTRIES:
-            self._dispatched.popitem(last=False)
+        with self._state_lock:
+            self._dispatched[key] = time.monotonic()
+            self._dispatched.move_to_end(key)
+            while len(self._dispatched) > _MAX_DEDUPE_ENTRIES:
+                self._dispatched.popitem(last=False)
 
     def _is_dispatched(self, swarm_id: str, seq: int, target_low: str) -> bool:
-        return (swarm_id, int(seq), target_low) in self._dispatched
+        with self._state_lock:
+            return (swarm_id, int(seq), target_low) in self._dispatched
 
-    def seed_existing(self, swarm_ids: list[str] | None = None) -> None:
-        """Record current board head seqs on startup so pre-existing posts are not re-dispatched."""
-        swarms_dir = self._board.state_dir / "swarms"
-        candidates: set[str] = set(swarm_ids or [])
-        if swarms_dir.is_dir():
-            try:
-                for entry in swarms_dir.iterdir():
-                    if entry.is_dir():
-                        candidates.add(entry.name)
-            except OSError:
-                pass
-        for sid in candidates:
-            _, bfile, _ = board_mod.resolve_board_location(sid, state_dir=self._board.state_dir)
-            try:
-                st = bfile.stat()
-                self._last_file_sigs[sid] = (st.st_mtime_ns, st.st_size, int(getattr(st, "st_ino", 0)))
-            except OSError:
-                self._last_file_sigs[sid] = None
-            vfile = bfile.parent / "view.json"
-            try:
-                vst = vfile.stat()
-                self._last_view_sigs[sid] = (vst.st_mtime_ns, vst.st_size, int(getattr(vst, "st_ino", 0)))
-            except OSError:
-                self._last_view_sigs[sid] = None
-            board = self._board.read_board(sid)
-            head = self._board.head_seq(board)
-            self._last_processed_seq[sid] = max(self._last_processed_seq.get(sid, 0), head)
-            pending_map = board.get("pendingMentions")
-            if isinstance(pending_map, dict) and any(v for v in pending_map.values()):
-                with self._pending_swarms_lock:
-                    self._swarms_with_pending.add(sid)
+    def _claim_dispatched(self, swarm_id: str, seq: int, target_low: str) -> bool:
+        """Atomically check-and-mark `(swarm_id, seq, target_low)` under `_state_lock` (prevents duplicate SSE wakes)."""
+        key = (swarm_id, int(seq), target_low)
+        with self._state_lock:
+            if key in self._dispatched:
+                return False
+            self._dispatched[key] = time.monotonic()
+            self._dispatched.move_to_end(key)
+            while len(self._dispatched) > _MAX_DEDUPE_ENTRIES:
+                self._dispatched.popitem(last=False)
+            return True
 
     def _emit_wake_if_needed(self, swarm_id: str, msg: dict[str, Any]) -> str | None:
         wake_kind = classify_wake_event(msg)
-        if wake_kind and self._emit_event is not None:
-            seq = int(msg.get("seq") or 0)
-            if not self._is_dispatched(swarm_id, seq, f"__sse:{wake_kind}"):
-                self._mark_dispatched(swarm_id, seq, f"__sse:{wake_kind}")
-                self._emit_event(
-                    swarm_id,
-                    wake_kind,
-                    {
-                        "swarmId": swarm_id,
-                        "seq": seq,
-                        "message": msg,
-                    },
-                )
+        if not wake_kind and (msg.get("mentions") or msg.get("channelMentions")):
+            wake_kind = classify_wake_event(msg, self._board.read_board(swarm_id))
+        if not wake_kind or self._emit_event is None:
+            return wake_kind
+        # Never emit wakes for closed/archived swarms or killed coordinator/primary!
+        _, lifecycle, _ = self._board.db.get_swarm_revision(swarm_id)
+        if lifecycle != "active":
+            return None
+        target_role = models.Role.COORDINATOR.value if wake_kind == "coordinator_wake" else models.Role.PRIMARY.value
+        if self._board.db.is_member_killed(swarm_id, target_role):
+            return None
+        seq = int(msg.get("seq") or 0)
+        if self._claim_dispatched(swarm_id, seq, f"__sse:{wake_kind}"):
+            self._emit_event(swarm_id, wake_kind, {"swarmId": swarm_id, "seq": seq, "message": msg})
         return wake_kind
 
     async def process_message(
@@ -395,69 +316,29 @@ class MentionRouter:
         *,
         board: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Process one newly posted message: emit SSE wake events and route worker mentions."""
-        direct_dispatches: list[tuple[str, str, list[dict[str, Any]]]] = []
-        async with self._ensure_lock():
-            res = await self._process_message_locked(
-                swarm_id,
-                msg,
-                board=board,
-                _defer_direct=direct_dispatches,
-            )
-        for d_sid, d_target, d_msgs in direct_dispatches:
-            try:
-                ok = await self._dispatch_worker_wake(d_sid, d_target, d_msgs)
-                if ok and d_target not in res["woken"]:
-                    res["woken"].append(d_target)
-            except Exception as exc:
-                await asyncio.to_thread(
-                    store.append_swarm_log,
-                    d_sid,
-                    "wakeup",
-                    {"event": "wake_dispatch_exception", "target": d_target, "error": str(exc)},
-                    state_dir=self._board.state_dir,
-                )
-        return res
-
-    async def _process_message_locked(
-        self,
-        swarm_id: str,
-        msg: dict[str, Any],
-        *,
-        board: dict[str, Any] | None = None,
-        _defer_direct: list[tuple[str, str, list[dict[str, Any]]]] | None = None,
-    ) -> dict[str, Any]:
+        """Route a newly posted message using transactional SQLite deliveries (no lock swap, no drop)."""
         sid = store.sanitize_swarm_id(swarm_id) or "default"
         if not isinstance(msg, dict):
             return {"wakeEvent": None, "woken": [], "queued": []}
 
-        seq = int(msg.get("seq") or 0)
-        if seq > 0:
-            self._last_processed_seq[sid] = max(self._last_processed_seq.get(sid, 0), seq)
-
-        wake_event = self._emit_wake_if_needed(sid, msg)
+        wake_event = await asyncio.to_thread(self._emit_wake_if_needed, sid, msg)
         cur_board = board if isinstance(board, dict) else await asyncio.to_thread(self._board.read_board, sid)
+        if str(cur_board.get("lifecycle") or "active") != "active":
+            return {"wakeEvent": None, "woken": [], "queued": []}
+
         targets = resolve_worker_targets(msg, cur_board)
         if not targets:
             return {"wakeEvent": wake_event, "woken": [], "queued": []}
 
+        seq = int(msg.get("seq") or 0)
         woken: list[str] = []
         queued: list[str] = []
+
         for target in targets:
-            tlow = target.lower()
-            if seq > 0 and self._is_dispatched(sid, seq, tlow):
+            if await asyncio.to_thread(self._board.db.is_member_killed, sid, target):
                 continue
-
-            mem = _find_member_record(cur_board, target)
-            if _is_member_killed(mem):
-                continue
-            last_read = int((mem or {}).get("lastReadSeq") or 0)
-            if seq > 0 and last_read >= seq:
-                self._mark_dispatched(sid, seq, tlow)
-                continue
-
-            busy = bool(self._is_worker_busy and self._is_worker_busy(sid, target))
-            if busy:
+            # Ensure a pending delivery row exists in SQLite even if process_message was called directly in tests
+            if seq > 0:
                 await asyncio.to_thread(
                     self._board.enqueue_pending_mention,
                     target,
@@ -473,26 +354,24 @@ class MentionRouter:
                     },
                     swarm_id=sid,
                 )
+            if self._is_worker_busy and self._is_worker_busy(sid, target):
                 with self._pending_swarms_lock:
                     self._swarms_with_pending.add(sid)
-                if seq > 0:
-                    self._mark_dispatched(sid, seq, tlow)
                 queued.append(target)
                 continue
 
             if self._debounce_seconds > 0:
-                await self._schedule_debounced_wake(sid, target, msg)
+                self._schedule_debounced_flush(sid, target)
                 woken.append(target)
-            elif _defer_direct is not None:
-                _defer_direct.append((sid, target, [msg]))
             else:
-                ok = await self._dispatch_worker_wake(sid, target, [msg])
+                ok = await self.flush_pending_for_worker(sid, target)
                 if ok:
                     woken.append(target)
 
         return {"wakeEvent": wake_event, "woken": woken, "queued": queued}
 
     def _enqueue_batch_on_failure(self, swarm_id: str, target: str, batch: list[dict[str, Any]]) -> None:
+        sid = store.sanitize_swarm_id(swarm_id) or "default"
         for m in batch:
             try:
                 self._board.enqueue_pending_mention(
@@ -507,492 +386,246 @@ class MentionRouter:
                         "files": list(m.get("files") or []),
                         "createdAt": m.get("createdAt"),
                     },
-                    swarm_id=swarm_id,
+                    swarm_id=sid,
                 )
             except Exception:
                 pass
         if batch:
             with self._pending_swarms_lock:
-                self._swarms_with_pending.add(swarm_id)
+                self._swarms_with_pending.add(sid)
 
-    async def _schedule_debounced_wake(self, swarm_id: str, target: str, msg: dict[str, Any]) -> None:
+    def _schedule_debounced_flush(self, swarm_id: str, target: str) -> None:
+        """Schedule coalesced DB-delivery flush; cancelling this timer loses ZERO rows because rows stay in SQLite."""
         key = (swarm_id, target.lower())
-        buf = self._debounce_buffers.setdefault(key, [])
-        seq = int(msg.get("seq") or 0)
-        if not any(int(x.get("seq") or 0) == seq and seq > 0 for x in buf):
-            buf.append(msg)
-
-        prev_task = self._debounce_tasks.get(key)
-        if prev_task and not prev_task.done():
-            prev_task.cancel()
+        prev = self._debounce_tasks.get(key)
+        if prev and not prev.done():
+            prev.cancel()
 
         async def _fire() -> None:
-            batch: list[dict[str, Any]] = []
-            dispatched = False
             try:
                 await asyncio.sleep(self._debounce_seconds)
-                async with self._ensure_lock():
-                    batch = self._debounce_buffers.pop(key, [])
-                if batch:
-                    dispatched = True
-                    await self._dispatch_worker_wake(swarm_id, target, batch)
+                await self.flush_pending_for_worker(swarm_id, target)
             except asyncio.CancelledError:
-                if batch and not dispatched:
-                    self._enqueue_batch_on_failure(swarm_id, target, batch)
                 return
             except Exception:
-                if batch and not dispatched:
-                    await asyncio.to_thread(self._enqueue_batch_on_failure, swarm_id, target, batch)
+                return
             finally:
                 if self._debounce_tasks.get(key) is asyncio.current_task():
                     self._debounce_tasks.pop(key, None)
 
         self._debounce_tasks[key] = asyncio.create_task(_fire())
 
+    async def flush_pending_for_worker(self, swarm_id: str, worker_name: str) -> bool:
+        """Atomically lease pending SQLite deliveries -> wake worker -> ack on success or release lease on failure."""
+        if self._wake_worker is None:
+            return False
+        sid = store.sanitize_swarm_id(swarm_id) or "default"
+        wname = str(worker_name or "").strip().lstrip("@")
+        if not wname:
+            return False
+
+        async with self._get_worker_lock(sid, wname):
+            if self._is_worker_busy and self._is_worker_busy(sid, wname):
+                with self._pending_swarms_lock:
+                    self._swarms_with_pending.add(sid)
+                return False
+
+            claimed = await asyncio.to_thread(
+                self._board.db.claim_deliveries,
+                sid,
+                wname,
+                lease_owner=f"router:{wname}",
+                lease_seconds=60.0,
+                limit=100,
+                ack=False,
+            )
+            if claimed["reason"] in ("killed", "swarm_closed"):
+                return False
+            deliveries = claimed.get("deliveries") or []
+            if not deliveries:
+                return False
+
+            delivery_ids = [int(d["deliveryId"]) for d in deliveries]
+            mem = await asyncio.to_thread(self._board.db.get_member, sid, wname)
+            last_read = int((mem or {}).get("lastReadSeq") or 0)
+
+            unread_msgs: list[dict[str, Any]] = []
+            already_read_ids: list[int] = []
+            to_dispatch_ids: list[int] = []
+            for d in deliveries:
+                d_id = int(d["deliveryId"])
+                ev_seq = int(d.get("eventSeq") or 0)
+                if ev_seq > 0 and last_read >= ev_seq:
+                    already_read_ids.append(d_id)
+                    continue
+                payload = dict(d.get("payload") or {})
+                payload.setdefault("seq", ev_seq)
+                unread_msgs.append(payload)
+                to_dispatch_ids.append(d_id)
+
+            if already_read_ids:
+                await asyncio.to_thread(self._board.db.ack_deliveries, sid, wname, already_read_ids)
+            if not unread_msgs:
+                return False
+
+            unread_msgs.sort(key=lambda m: int(m.get("seq") or 0))
+            prompt = format_wake_prompt(unread_msgs, target_worker=wname)
+            seqs = [int(m.get("seq") or 0) for m in unread_msgs if int(m.get("seq") or 0) > 0]
+            try:
+                ok = await self._wake_worker(sid, wname, prompt)
+            except asyncio.CancelledError:
+                await asyncio.to_thread(self._board.db.release_delivery_leases, sid, wname, to_dispatch_ids)
+                raise
+            except Exception as exc:
+                await asyncio.to_thread(self._board.db.release_delivery_leases, sid, wname, to_dispatch_ids)
+                await asyncio.to_thread(
+                    store.append_swarm_log,
+                    sid,
+                    "wakeup",
+                    {"event": "wake_dispatch_error", "target": wname, "seqs": seqs, "error": str(exc)},
+                    state_dir=self._board.state_dir,
+                )
+                return False
+
+            if ok:
+                await asyncio.to_thread(self._board.db.ack_deliveries, sid, wname, to_dispatch_ids)
+                for s in seqs:
+                    self._mark_dispatched(sid, s, wname.lower())
+                if seqs:
+                    # Mark delivered seqs read and advance last_read_seq to max(seqs) to prevent duplicate re-wakes.
+                    await asyncio.to_thread(
+                        self._board.db.mark_messages_read,
+                        sid,
+                        wname,
+                        selected_seqs=set(seqs),
+                        advance_contiguous=False,
+                        min_last_read_seq=max(seqs),
+                    )
+                await asyncio.to_thread(
+                    store.append_swarm_log,
+                    sid,
+                    "wakeup",
+                    {"event": "wake_dispatch_ok", "target": wname, "seqs": seqs},
+                    state_dir=self._board.state_dir,
+                )
+                return True
+
+            await asyncio.to_thread(self._board.db.release_delivery_leases, sid, wname, to_dispatch_ids)
+            await asyncio.to_thread(
+                store.append_swarm_log,
+                sid,
+                "wakeup",
+                {"event": "wake_dispatch_failed", "target": wname, "seqs": seqs},
+                state_dir=self._board.state_dir,
+            )
+            return False
+
     async def _dispatch_worker_wake(
         self,
         swarm_id: str,
-        target: str,
-        new_messages: list[dict[str, Any]],
+        worker_name: str,
+        batch: list[dict[str, Any]],
     ) -> bool:
-        if self._wake_worker is None:
-            return False
-
-        board = await asyncio.to_thread(self._board.read_board, swarm_id)
-        if _is_member_killed(_find_member_record(board, target)):
-            await asyncio.to_thread(self._board.drain_pending_mentions, target, swarm_id=swarm_id)
-            return False
-
-        # Re-check busy right before dispatch in case worker started between enqueue & flush.
-        if self._is_worker_busy and self._is_worker_busy(swarm_id, target):
-            unread_new = _filter_unread_for_member(new_messages, board, target)
-            if unread_new:
-                def _enqueue_busy_sync() -> None:
-                    for m in unread_new:
-                        seq = int(m.get("seq") or 0)
-                        self._board.enqueue_pending_mention(
-                            target,
-                            {
-                                "seq": seq,
-                                "sender": m.get("sender"),
-                                "channel": m.get("channel"),
-                                "type": m.get("type"),
-                                "summary": m.get("summary"),
-                                "details": m.get("details"),
-                                "files": list(m.get("files") or []),
-                                "createdAt": m.get("createdAt"),
-                            },
-                            swarm_id=swarm_id,
-                        )
-                await asyncio.to_thread(_enqueue_busy_sync)
-                with self._pending_swarms_lock:
-                    self._swarms_with_pending.add(swarm_id)
-                for m in unread_new:
-                    seq = int(m.get("seq") or 0)
-                    if seq > 0:
-                        self._mark_dispatched(swarm_id, seq, target.lower())
-            return False
-
-        pending = await asyncio.to_thread(self._board.drain_pending_mentions, target, swarm_id=swarm_id)
-        combined: list[dict[str, Any]] = []
-        seen_seqs: set[int] = set()
-        for m in [*pending, *new_messages]:
-            seq = int(m.get("seq") or 0)
-            if seq > 0 and seq in seen_seqs:
-                continue
-            if seq > 0:
-                seen_seqs.add(seq)
-            combined.append(m)
-
-        combined = _filter_unread_for_member(combined, board, target)
-        if not combined:
-            return False
-        combined.sort(key=lambda m: int(m.get("seq") or 0))
-        prompt = format_wake_prompt(combined, target_worker=target)
-        seqs = [int(m.get("seq") or 0) for m in combined if int(m.get("seq") or 0) > 0]
-        try:
-            ok = await self._wake_worker(swarm_id, target, prompt)
-        except asyncio.CancelledError:
-            self._enqueue_batch_on_failure(swarm_id, target, combined)
-            raise
-        except Exception as exc:
-            await asyncio.to_thread(
-                store.append_swarm_log,
-                swarm_id,
-                "wakeup",
-                {"event": "wake_dispatch_error", "target": target, "seqs": seqs, "error": str(exc)},
-                state_dir=self._board.state_dir,
-            )
-            await asyncio.to_thread(self._enqueue_batch_on_failure, swarm_id, target, combined)
-            return False
-        if ok:
-            await asyncio.to_thread(
-                store.append_swarm_log,
-                swarm_id,
-                "wakeup",
-                {"event": "wake_dispatch_ok", "target": target, "seqs": seqs},
-                state_dir=self._board.state_dir,
-            )
-            max_seq = 0
-            for m in combined:
-                seq = int(m.get("seq") or 0)
-                if seq > 0:
-                    self._mark_dispatched(swarm_id, seq, target.lower())
-                    if seq > max_seq:
-                        max_seq = seq
-            if max_seq > 0:
-                await asyncio.to_thread(self._board.mark_member_read, target, max_seq, swarm_id=swarm_id)
-        else:
-            await asyncio.to_thread(
-                store.append_swarm_log,
-                swarm_id,
-                "wakeup",
-                {"event": "wake_dispatch_failed", "target": target, "seqs": seqs},
-                state_dir=self._board.state_dir,
-            )
-            # Re-queue on failure so no mention is lost silently.
-            await asyncio.to_thread(self._enqueue_batch_on_failure, swarm_id, target, combined)
-        return ok
-
-    async def _flush_pending_locked(self, sid: str, worker_name: str, *, board: dict[str, Any] | None = None) -> bool:
-        if self._wake_worker is None:
-            return False
-        if self._is_worker_busy and self._is_worker_busy(sid, worker_name):
-            with self._pending_swarms_lock:
-                self._swarms_with_pending.add(sid)
-            return False
-        cur_board = board if isinstance(board, dict) else await asyncio.to_thread(self._board.read_board, sid)
-        if _is_member_killed(_find_member_record(cur_board, worker_name)):
-            await asyncio.to_thread(self._board.drain_pending_mentions, worker_name, swarm_id=sid)
-            return False
-        pending = await asyncio.to_thread(self._board.drain_pending_mentions, worker_name, swarm_id=sid)
-        if not pending:
-            return False
-        pending = _filter_unread_for_member(pending, cur_board, worker_name)
-        if not pending:
-            return False
-        pending.sort(key=lambda m: int(m.get("seq") or 0))
-        prompt = format_wake_prompt(pending, target_worker=worker_name)
-        seqs = [int(m.get("seq") or 0) for m in pending if int(m.get("seq") or 0) > 0]
-        try:
-            ok = await self._wake_worker(sid, worker_name, prompt)
-        except asyncio.CancelledError:
-            self._enqueue_batch_on_failure(sid, worker_name, pending)
-            raise
-        except Exception as exc:
-            await asyncio.to_thread(
-                store.append_swarm_log,
-                sid,
-                "wakeup",
-                {"event": "wake_flush_error", "target": worker_name, "seqs": seqs, "error": str(exc)},
-                state_dir=self._board.state_dir,
-            )
-            await asyncio.to_thread(self._enqueue_batch_on_failure, sid, worker_name, pending)
-            return False
-        if ok:
-            await asyncio.to_thread(
-                store.append_swarm_log,
-                sid,
-                "wakeup",
-                {"event": "wake_flush_ok", "target": worker_name, "seqs": seqs},
-                state_dir=self._board.state_dir,
-            )
-            max_seq = 0
-            for m in pending:
-                seq = int(m.get("seq") or 0)
-                if seq > 0:
-                    self._mark_dispatched(sid, seq, worker_name.lower())
-                    if seq > max_seq:
-                        max_seq = seq
-            if max_seq > 0:
-                await asyncio.to_thread(self._board.mark_member_read, worker_name, max_seq, swarm_id=sid)
-        else:
-            await asyncio.to_thread(
-                store.append_swarm_log,
-                sid,
-                "wakeup",
-                {"event": "wake_flush_failed", "target": worker_name, "seqs": seqs},
-                state_dir=self._board.state_dir,
-            )
-            await asyncio.to_thread(self._enqueue_batch_on_failure, sid, worker_name, pending)
-        return ok
-
-    async def flush_pending_for_worker(self, swarm_id: str, worker_name: str) -> bool:
-        """Replay any queued `pendingMentions` for `worker_name` once its turn finishes."""
+        """Ensure `batch` entries are durably queued in SQLite deliveries and dispatch via serialized flush."""
         sid = store.sanitize_swarm_id(swarm_id) or "default"
-        return await self._flush_pending_locked(sid, worker_name)
-
-    def _scan_disk_sync(
-        self,
-        swarms_dir: Path,
-        known_sids: set[str],
-        prev_file_sigs: dict[str, tuple[int, int, int] | None],
-        prev_view_sigs: dict[str, tuple[int, int, int] | None],
-        pending_sids: set[str],
-    ) -> list[dict[str, Any]]:
-        """Run blocking directory scan, stat checks, board reads, and narrator read-cursor updates off the event loop."""
-        candidates = set(known_sids)
-        if swarms_dir.is_dir():
-            try:
-                for entry in swarms_dir.iterdir():
-                    if entry.is_dir():
-                        candidates.add(entry.name)
-            except OSError:
-                pass
-
-        scanned: list[dict[str, Any]] = []
-        for sid in sorted(candidates):
-            _, bfile, _ = board_mod.resolve_board_location(sid, state_dir=self._board.state_dir)
-            try:
-                st = bfile.stat()
-                sig: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, int(getattr(st, "st_ino", 0)))
-            except OSError:
-                sig = None
-
-            prev_sig = prev_file_sigs.get(sid)
-            sig_changed = sig is not None and sig != prev_sig
-            vfile = bfile.parent / "view.json"
-            try:
-                vst = vfile.stat()
-                view_sig: tuple[int, int, int] | None = (vst.st_mtime_ns, vst.st_size, int(getattr(vst, "st_ino", 0)))
-            except OSError:
-                view_sig = None
-            prev_view_sig = prev_view_sigs.get(sid)
-            view_changed = view_sig is not None and view_sig != prev_view_sig
-
-            if not sig_changed and not view_changed and sid not in pending_sids:
-                continue
-
-            board = self._board.read_board(sid)
-            head_now = self._board.head_seq(board)
-            next_seq_before = int(board.get("nextSeq") or 1)
-            if view_changed and head_now > 0:
-                marked_any = False
-                for mname, mrec in (board.get("members") or {}).items():
-                    if not isinstance(mrec, dict) or _is_member_killed(mrec):
-                        continue
-                    mrole = str(mrec.get("role") or "").strip().lower()
-                    if mrole == models.Role.NARRATOR.value or mname.lower().startswith("narrator"):
-                        if int(mrec.get("lastReadSeq") or 0) < head_now:
-                            self._board.mark_member_read(mname, head_now, swarm_id=sid)
-                            marked_any = True
-                if marked_any:
-                    try:
-                        st_pre = bfile.stat()
-                        sig_pre: tuple[int, int, int] | None = (
-                            st_pre.st_mtime_ns,
-                            st_pre.st_size,
-                            int(getattr(st_pre, "st_ino", 0)),
-                        )
-                    except OSError:
-                        sig_pre = None
-                    board_after = self._board.read_board(sid)
-                    head_after = self._board.head_seq(board_after)
-                    next_seq_after = int(board_after.get("nextSeq") or 1)
-                    try:
-                        st_post = bfile.stat()
-                        sig_post: tuple[int, int, int] | None = (
-                            st_post.st_mtime_ns,
-                            st_post.st_size,
-                            int(getattr(st_post, "st_ino", 0)),
-                        )
-                    except OSError:
-                        sig_post = None
-                    board_advanced = head_after > head_now or next_seq_after > next_seq_before
-                    if board_advanced:
-                        board = board_after
-                        head_now = head_after
-                        sig_changed = True
-                    else:
-                        board = board_after
-                    if sig_pre is not None and sig_pre == sig_post:
-                        sig = sig_post
-
-            scanned.append({
-                "sid": sid,
-                "sig": sig,
-                "sigChanged": sig_changed,
-                "viewSig": view_sig,
-                "viewChanged": view_changed,
-                "board": board,
-                "head": head_now,
-            })
-        return scanned
+        if batch:
+            await asyncio.to_thread(self._enqueue_batch_on_failure, sid, worker_name, list(batch))
+        return await self.flush_pending_for_worker(sid, worker_name)
 
     async def poll_disk_once(self, swarm_ids: list[str] | None = None) -> list[dict[str, Any]]:
-        """Check `board.json` mtime/size for changes off-loop, route unseen messages, and replay orphaned mentions."""
+        """Flush unclaimed SQLite outbox deliveries for idle non-killed workers & emit coordinator/primary wakes off-loop."""
         results: list[dict[str, Any]] = []
-        direct_dispatches: list[tuple[str, str, list[dict[str, Any]]]] = []
-        pending_flushes: list[tuple[str, str, dict[str, Any]]] = []
-        check_empty_swarms: list[str] = []
-
-        async with self._ensure_lock():
-            swarms_dir = self._board.state_dir / "swarms"
-            known_sids: set[str] = set(swarm_ids or [])
-            known_sids.update(self._last_processed_seq.keys())
-            with self._pending_swarms_lock:
-                pending_sids = set(self._swarms_with_pending)
-            known_sids.update(pending_sids)
-            prev_file_sigs = dict(self._last_file_sigs)
-            prev_view_sigs = dict(self._last_view_sigs)
-
-        scanned = await asyncio.to_thread(
-            self._scan_disk_sync,
-            swarms_dir,
-            known_sids,
-            prev_file_sigs,
-            prev_view_sigs,
-            pending_sids,
-        )
-
-        if scanned:
-            async with self._ensure_lock():
-                for item in scanned:
-                    sid = str(item["sid"])
-                    sig = item["sig"]
-                    sig_changed = bool(item["sigChanged"])
-                    view_sig = item["viewSig"]
-                    view_changed = bool(item["viewChanged"])
-                    board = item["board"]
-                    head_now = int(item["head"] or 0)
-
-                    if sig is not None:
-                        self._last_file_sigs[sid] = sig
-                    if view_sig is not None:
-                        self._last_view_sigs[sid] = view_sig
-
-                    if view_changed and self._emit_event is not None:
-                        self._emit_event(
-                            sid,
-                            "board_update",
-                            {"swarmId": sid, "head": head_now, "viewUpdated": True},
-                        )
-
-                    if sig_changed:
-                        last_seq = self._last_processed_seq.get(sid, 0)
-                        unseen = [
-                            m for m in (board.get("messages") or [])
-                            if isinstance(m, dict) and int(m.get("seq") or 0) > last_seq
-                        ]
-                        unseen.sort(key=lambda m: int(m.get("seq") or 0))
-                        if unseen:
-                            if self._emit_event is not None:
-                                self._emit_event(
-                                    sid,
-                                    "board_update",
-                                    {"swarmId": sid, "head": head_now},
-                                )
-                            for msg in unseen:
-                                res = await self._process_message_locked(
-                                    sid,
-                                    msg,
-                                    board=board,
-                                    _defer_direct=direct_dispatches,
-                                )
-                                results.append({"swarmId": sid, "seq": msg.get("seq"), **res})
-
-                    # Close TOCTOU race between enqueue_pending_mention and turn completion:
-                    # replay any queued mentions for idle, non-killed workers.
-                    pending_map = board.get("pendingMentions") if isinstance(board.get("pendingMentions"), dict) else {}
-                    non_empty_targets = [
-                        str(wkey) for wkey, items in pending_map.items()
-                        if isinstance(items, list) and len(items) > 0
-                    ]
-                    if not non_empty_targets:
-                        with self._pending_swarms_lock:
-                            self._swarms_with_pending.discard(sid)
-                    elif self._wake_worker is not None:
-                        still_busy = False
-                        for wkey in non_empty_targets:
-                            if self._is_worker_busy and self._is_worker_busy(sid, wkey):
-                                still_busy = True
-                                continue
-                            pending_flushes.append((sid, wkey, board))
-                        if not still_busy:
-                            check_empty_swarms.append(sid)
-
-        for d_sid, d_target, d_msgs in direct_dispatches:
-            try:
-                await self._dispatch_worker_wake(d_sid, d_target, d_msgs)
-            except Exception:
-                pass
-        for f_sid, f_wkey, f_board in pending_flushes:
-            try:
-                await self._flush_pending_locked(f_sid, f_wkey, board=f_board)
-            except Exception:
-                pass
-        for sid in check_empty_swarms:
-            try:
-                refreshed = await asyncio.to_thread(self._board.read_board, sid)
-                ref_pending = refreshed.get("pendingMentions") if isinstance(refreshed.get("pendingMentions"), dict) else {}
-                if not any(isinstance(v, list) and len(v) > 0 for v in ref_pending.values()):
-                    with self._pending_swarms_lock:
-                        self._swarms_with_pending.discard(sid)
-            except Exception:
-                pass
+        target_sids = {store.sanitize_swarm_id(s) for s in (swarm_ids or []) if store.sanitize_swarm_id(s)}
+        pairs = await asyncio.to_thread(self._board.db.list_swarms_with_pending_deliveries)
+        for sid, recip in pairs:
+            if target_sids and sid not in target_sids:
+                continue
+            rlow = recip.strip().lower()
+            if rlow in (models.Role.COORDINATOR.value, models.Role.PRIMARY.value):
+                if self._emit_event is not None:
+                    pend = await asyncio.to_thread(self._board.db.list_pending_deliveries, sid, recip, limit=50)
+                    for d in pend:
+                        payload = d.get("payload") if isinstance(d.get("payload"), dict) else {}
+                        wake_kind = str(d.get("kind") or "")
+                        if wake_kind not in ("coordinator_wake", "primary_wake"):
+                            wake_kind = "coordinator_wake" if rlow == models.Role.COORDINATOR.value else "primary_wake"
+                        ev_seq = int(d.get("eventSeq") or payload.get("seq") or 0)
+                        if not await asyncio.to_thread(self._board.db.is_member_killed, sid, rlow):
+                            if self._claim_dispatched(sid, ev_seq, f"__sse:{wake_kind}"):
+                                self._emit_event(sid, wake_kind, {"swarmId": sid, "seq": ev_seq, "message": payload})
+                                results.append({"swarmId": sid, "wakeEvent": wake_kind, "woken": [], "queued": []})
+                continue
+            mem = await asyncio.to_thread(self._board.db.get_member, sid, recip)
+            if not mem or str(mem.get("runtime") or "hermes").lower() != "hermes":
+                continue
+            if mem.get("killed") or str(mem.get("role") or "").lower() in (models.Role.COORDINATOR.value, models.Role.PRIMARY.value):
+                continue
+            ok = await self.flush_pending_for_worker(sid, recip)
+            if ok:
+                results.append({"swarmId": sid, "woken": [recip], "queued": []})
         return results
 
+    def seed_existing(self, swarm_ids: list[str] | None = None) -> None:
+        """Populate `_swarms_with_pending` directly from durable SQLite deliveries (zero disk stat scan)."""
+        target_sids = {store.sanitize_swarm_id(s) for s in (swarm_ids or []) if store.sanitize_swarm_id(s)}
+        pairs = self._board.db.list_swarms_with_pending_deliveries()
+        with self._pending_swarms_lock:
+            for sid, _recip in pairs:
+                if not target_sids or sid in target_sids:
+                    self._swarms_with_pending.add(sid)
+
     def start_watcher(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
-        """Start the 500ms background disk watcher task (idempotent)."""
-        target_loop = loop
-        if target_loop is None:
+        """Start a zero-polling reactive listener on `SwarmDB.notifier` to flush out-of-band SQLite deliveries."""
+        try:
+            target_loop = loop or asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._watcher_task is not None and not self._watcher_task.done():
+            return
+
+        async def _reactive_loop() -> None:
+            stop_ev = asyncio.Event()
+            self._watcher_stop = stop_ev
+            ev, _reasons, reg_tok = self._board.db.notifier.register("*")
             try:
-                target_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return
-        if target_loop.is_closed():
-            return
-        if (
-            self._watcher_task is not None
-            and not self._watcher_task.done()
-            and self._watcher_loop is target_loop
-            and not self._watcher_loop.is_closed()
-        ):
-            return
-
-        if not self._seeded:
-            self.seed_existing()
-            self._seeded = True
-        self._watcher_loop = target_loop
-        stop_ev = asyncio.Event()
-        self._stop_event = stop_ev
-
-        async def _loop() -> None:
-            while not stop_ev.is_set():
+                # Drain any already-pending deliveries once at startup
                 try:
                     await self.poll_disk_once()
                 except Exception:
                     pass
-                try:
-                    await asyncio.wait_for(stop_ev.wait(), timeout=self._poll_interval)
-                except asyncio.TimeoutError:
-                    continue
+                while not stop_ev.is_set():
+                    ev.clear()
+                    wait_notify = asyncio.create_task(ev.wait())
+                    wait_stop = asyncio.create_task(stop_ev.wait())
+                    try:
+                        done, pending = await asyncio.wait(
+                            (wait_notify, wait_stop),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                        if stop_ev.is_set():
+                            break
+                        if wait_notify in done:
+                            try:
+                                await self.poll_disk_once()
+                            except Exception:
+                                pass
+                    except asyncio.CancelledError:
+                        wait_notify.cancel()
+                        wait_stop.cancel()
+                        raise
+            finally:
+                self._board.db.notifier.unregister(reg_tok)
+                if self._watcher_stop is stop_ev:
+                    self._watcher_stop = None
 
-        def _spawn() -> None:
-            if (
-                self._watcher_task is not None
-                and not self._watcher_task.done()
-                and self._watcher_loop is target_loop
-            ):
-                return
-            self._watcher_task = target_loop.create_task(_loop(), name="swarm-board-disk-watcher")
-
-        try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-        if running is target_loop:
-            _spawn()
-        else:
-            try:
-                target_loop.call_soon_threadsafe(_spawn)
-            except RuntimeError:
-                pass
+        self._watcher_task = target_loop.create_task(_reactive_loop())
 
     async def stop_watcher(self) -> None:
-        """Stop the background disk watcher and cancel pending debounce tasks cleanly."""
-        if self._stop_event is not None:
-            self._stop_event.set()
+        """Stop the reactive outbox listener and cancel debounce timers (deliveries remain durable in SQLite)."""
+        if self._watcher_stop is not None:
+            self._watcher_stop.set()
         if self._watcher_task is not None and not self._watcher_task.done():
             self._watcher_task.cancel()
             try:
@@ -1000,12 +633,8 @@ class MentionRouter:
             except (asyncio.CancelledError, Exception):
                 pass
         self._watcher_task = None
-        self._watcher_loop = None
         for task in list(self._debounce_tasks.values()):
             if not task.done():
                 task.cancel()
-        for (sid, target_key), pending_batch in list(self._debounce_buffers.items()):
-            if pending_batch:
-                await asyncio.to_thread(self._enqueue_batch_on_failure, sid, target_key, pending_batch)
         self._debounce_tasks.clear()
         self._debounce_buffers.clear()

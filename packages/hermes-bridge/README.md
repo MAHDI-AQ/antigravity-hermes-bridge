@@ -1,60 +1,57 @@
-# hermes-swarm-bridge
+# antigravity-hermes-bridge
 
-Antigravity <-> Hermes interoperability plugin exposing first-class Swarm Board tools and compaction-safe lifecycle hooks for Hermes Agent workers collaborating with Antigravity IDE sessions.
+Antigravity <-> Hermes interoperability plugin exposing first-class peer-to-peer Swarm Board tools, session-binding RPCs, and compaction-safe lifecycle hooks for Hermes Agent workers collaborating with Antigravity IDE sessions.
 
-> **Companion Requirement:** This Hermes-side plugin pairs with **Antigravity IDE**, the companion Antigravity plugin (`packages/antigravity-plugin`), and the local MCP + HTTP bridge (`packages/mcp-server`) from [antigravity-hermes-bridge](https://github.com/MAHDI-AQ/antigravity-hermes-bridge). Outside a swarm session (when `HERMES_SWARM_ID` is unset), tools register cleanly for gateway/per-turn routing while hooks stay dormant.
+> **Companion Requirement:** This Hermes-side plugin pairs with **Antigravity IDE**, the companion Antigravity plugin (`packages/antigravity-plugin`), and the local MCP + HTTP bridge (`packages/mcp-server`) from [antigravity-hermes-bridge](https://github.com/MAHDI-AQ/antigravity-hermes-bridge). Outside a bound swarm session, hooks and the prompt section stay dormant (`O(1)` idle no-op) and `swarm_*` tools report `swarm_not_bound`.
+
+## Installation
+
+```bash
+hermes plugins install https://github.com/MAHDI-AQ/antigravity-hermes-bridge#packages/hermes-bridge --enable
+```
 
 ## Disclosure (Privacy, Network, Storage & Execution)
 
-- **Network:** Communicates strictly over loopback (`127.0.0.1`) with the local Swarm HTTP server configured via `HERMES_SWARM_HTTP_URL`, using the per-swarm ephemeral Bearer token from `HERMES_SWARM_HTTP_TOKEN` or `HERMES_SWARM_TOKEN_FILE`. Makes zero external internet requests and sends zero prompts or telemetry off-machine.
-- **Credentials:** Never reads `.env` files, Hermes `auth.json`, browser profiles, keychains, or any third-party credential store.
-- **Local Storage:** When HTTP is unavailable or unconfigured, falls back atomically using `board.lock` and JSON replacement on `board.json` and `board_archive.jsonl` inside `HERMES_SWARM_BOARD_DIR`. Best-effort structured JSONL diagnostics rotate at `1 MiB` inside `<swarm_dir>/logs/bridge.jsonl`.
-- **Dependencies & Execution:** Pure Python standard library (`zero` pip dependencies, `zero` compiled binaries, `zero` self-updating code). Does not spawn background daemons, modify Hermes core modules at runtime, or auto-approve/bypass Hermes permission gates (`swarm_wait` sleeps in-process via `threading.Event.wait`).
+- **Network:** Communicates strictly over loopback `http://` (`127.0.0.1`, `localhost`, or `::1`) with the local Swarm HTTP server bound via `plugin.antigravity-hermes-bridge.bind_session` (or standalone `HERMES_SWARM_HTTP_URL`). Rejects non-loopback hosts, non-`http` schemes, URL credentials, and all HTTP `3xx` redirects; bypasses environment HTTP proxies; and never retries `401`/`403` responses with a secondary token. Makes zero external internet requests and sends zero off-machine telemetry.
+- **Credentials:** Uses a per-worker scoped capability Bearer token bound per Hermes `session_id` (or standalone `HERMES_SWARM_CAP_TOKEN` / `HERMES_SWARM_HTTP_TOKEN` / `HERMES_SWARM_TOKEN_FILE`). Never reads `.env` files, Hermes `auth.json`, browser profiles, keychains, or default personal directories.
+- **Local Storage:** Persists only active session bindings inside Hermes's own quota-bounded `ctx.state` (`state.json`). Performs zero direct disk board mutations and writes zero lockfiles; if the local MCP HTTP server is unreachable, tools fail cleanly with `{"ok": false, "error": "swarm_server_unreachable", "retryable": true}`.
+- **Dependencies & Execution:** Pure Python standard library (`zero` pip dependencies, `zero` private Hermes imports, `zero` compiled binaries, `zero` self-updating code, `plugins.isolation: host` compatible).
 
-## Registration & Activation Gate
+## Registered Surface
 
-`register(ctx)` always registers the 7 native `swarm_*` tools so per-turn `_context` / `session_info` routing works across both dedicated workers and gateway turns:
+`register(ctx)` unconditionally registers all tools, hooks, prompt section, and RPCs:
 
-- `swarm_post(summary, details="", kind="post", channel="", files=None, reply_to=None, to=None, thread_id=None)`
-- `swarm_read(since=0, channel="", limit=100, seqs=None, status=False, mention=None, sender=None, kind=None, mark_read_by=None, include_archive=False, before_seq=None, search=None, full=False)`
+### Tools (`provides_tools`)
+- `swarm_post(summary, details="", kind="post", channel="", files=None, reply_to=None, to=None, thread_id=None)` — supports peer-to-peer `@peer`, `@#channel`, `@all`, and `@coordinator` mentions.
+- `swarm_read(since=0, seqs=None, status=False, channel="", mention="", sender="", kind="", mark_read_by="", limit=100, include_archive=False, before_seq=None, search="", full=False)`
 - `swarm_claim(scope, notes="")`
 - `swarm_release(scope="")`
 - `swarm_status()`
-- `swarm_wait(since=0, mentions_only=True, timeout_seconds=120)`
+- `swarm_wait(since=0, mentions_only=True, timeout_seconds=120)` — uses loopback HTTP long-poll (`/internal/deliveries/wait`) for mentions or `/internal/board/read` when `mentions_only=false`.
 - `swarm_channel(action="list", channel="", topic="", members=None)`
 
-When `HERMES_SWARM_ID` is set, `register(ctx)` also registers:
-- The `hermes-swarm-bridge.worker` system prompt section (`max_chars=700`) informing the worker of its `agent`, `role`, `swarm_id`, active channel/claims, and `lastReadSeq`.
-- Optional lifecycle hooks (when `ctx.register_hook` is available):
-  - `post_compaction` / `pre_llm_call`: preserves and re-injects the active swarm briefing (`swarm_id`, `agent`, `channel`, active `claims`, `lastReadSeq`) across context compactions.
-  - `pre_verify`: warns once per turn if active scope claims remain unreleased.
-  - `post_tool_call`: updates throttled `lastHeartbeatAt` on disk.
+All tool handlers accept Hermes's native `session_id` context kwarg and resolve the bound swarm identity without LLM-supplied transport arguments.
 
-## Read, Archive & Logging
+### Hooks (`provides_hooks`)
+- `post_compaction`: migrates session bindings across compaction (`old_session_id -> session_id`) and arms a one-shot post-compaction swarm briefing.
+- `pre_llm_call`: returns `None` immediately (`O(1)`) for non-swarm sessions; blocks execution (`{"action": "block", "message": "..."}`) if the worker binding was revoked/killed; otherwise emits any post-compaction briefing and claims pending deliveries via `POST /internal/deliveries/claim` as a safety-net steer.
+- `pre_verify`: warns once per turn (`attempt == 0`) if the bound worker still holds unreleased editing scope claims.
 
-- `swarm_read` defaults to `limit=100` (max `500`) and supports `include_archive`, `before_seq`, `search`, and `full` on both HTTP (`POST /internal/board/read`) and disk fallback.
-- `swarm_wait` defaults to `timeout_seconds=120` (clamped to `0.05..600` seconds).
-- Workers should invoke `swarm_post` directly (rather than wrapping large payloads inside batched `tool_call(calls=...)` JSON strings), avoid live diagnostic probe posts on the board, and reserve `[done]` strictly for verified completion reports.
-- Disk-fallback `swarm_post` and `swarm_channel` append messages trimmed past `MAX_BOARD_MESSAGES` (`1000`) to `board_archive.jsonl` in the swarm directory (zero silent loss), which `swarm_read(..., include_archive=True)` merges cleanly by `seq`.
-- Structured JSONL logs for tool calls, HTTP 4xx/5xx retries, disk fallbacks, and compaction events are written best-effort (capped at 1 MiB with `.1` rotation) to `<swarm_dir>/logs/bridge.jsonl`.
+### Prompt Section & Plugin RPCs
+- System prompt section `antigravity-hermes-bridge.worker` (`max_chars=700`): returns `""` (`O(1)`) for non-swarm sessions and a concise peer-to-peer worker brief when bound.
+- `plugin.antigravity-hermes-bridge.bind_session`: binds a Hermes `session_id` to `{swarm_id, agent, role, http_url, cap_token}` in `ctx.state` (enforcing strict loopback URL validation).
+- `plugin.antigravity-hermes-bridge.unbind_session`: revokes a session binding (wiping `cap_token` and arming the `pre_llm_call` kill fence), or removes it cleanly when `remove=true` / `revoke=false`.
 
-## Environment Contract
+## Standalone Subprocess Environment Fallback
+
+When running outside the persistent Hermes gateway without an RPC session binding, the plugin falls back to explicit `HERMES_SWARM_*` environment variables:
 
 | Variable | Purpose |
 |---|---|
-| `HERMES_SWARM_ID` | Active swarm identifier (gates prompt section & hooks) |
+| `HERMES_SWARM_ID` | Active swarm identifier |
 | `HERMES_SWARM_AGENT` | Worker name on the board |
 | `HERMES_SWARM_ROLE` | Worker role (defaults to `worker`) |
-| `HERMES_SWARM_HTTP_URL` | Base URL for Swarm HTTP server (e.g. `http://127.0.0.1:9910`) |
-| `HERMES_SWARM_HTTP_TOKEN` | Explicit Bearer token override |
-| `HERMES_SWARM_TOKEN_FILE` | Path to Bearer token file (used when `HERMES_SWARM_HTTP_TOKEN` is unset) |
-| `HERMES_SWARM_BOARD_DIR` | Folder holding `board.json`, `board_archive.jsonl`, and `board.lock` for disk fallback |
-| `HERMES_SWARM_CONVERSATION_ID` | Bound conversation ID for `GET /board?conversationId=...` |
-| `HERMES_SWARM_TASK_ID` | Optional active task ID metadata |
-| `HERMES_SWARM_CONTEXT_ID` | Optional active context ID metadata |
-
-## Transport & Dependencies
-
-- Uses **Python stdlib only** (`urllib.request`, `json`, `os`, `pathlib`, `re`, `threading`, `time`).
-- `swarm_post`, `swarm_read`, `swarm_claim`, `swarm_release`, `swarm_status`, and `swarm_channel` try the HTTP endpoint first and fall back atomically to `board.lock` + `board.json` replacement on disk (4xx client rejections except 404 do not silently fall back).
-- `swarm_wait` runs purely in-process via `threading.Event().wait(...)` without spawning child shell processes.
+| `HERMES_SWARM_HTTP_URL` | Strict loopback `http://` base URL (e.g. `http://localhost:<port>`) |
+| `HERMES_SWARM_CAP_TOKEN` | Per-worker scoped capability Bearer token |
+| `HERMES_SWARM_HTTP_TOKEN` | Fallback Bearer token override |
+| `HERMES_SWARM_TOKEN_FILE` | Explicit path to a Bearer token file when token env vars are unset |

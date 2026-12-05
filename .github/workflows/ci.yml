@@ -19,9 +19,12 @@ jobs:
           python-version: "3.12"
       - name: Run privacy & portability gate
         run: python scripts/check_privacy.py
-      - name: Verify installer dry-run and syntax
+      - name: Verify installer copy/link dry-runs, marketplace parity, and syntax
         run: |
-          python scripts/install.py --dry-run --json
+          python -m pip install --upgrade pip pyyaml
+          python scripts/install.py --mode copy --dry-run --json
+          python scripts/install.py --mode link --dry-run --json
+          python scripts/prepare_hermes_catalog.py --check-only --allow-missing-hermes
           python -m py_compile packages/mcp-server/*.py packages/hermes-bridge/*.py scripts/*.py
 
   test-matrix:
@@ -40,24 +43,50 @@ jobs:
         with:
           node-version: "22"
       - name: Run zero-dependency hermes-bridge tests
+        timeout-minutes: 3
         run: python -m unittest discover -s packages/hermes-bridge/tests -p "test_*.py" -v
       - name: Install mcp-server test dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e "./packages/mcp-server[dev]"
-      - name: Run mcp-server unit tests (90s bound)
+      - name: Run modular mcp-server test pyramid (contract/invariants/chaos/e2e)
         timeout-minutes: 5
-        run: python -m unittest discover -s packages/mcp-server/tests -p "test_hermes_a2a.py" -v
+        run: python -m unittest discover -s packages/mcp-server/tests -p "test_*.py" -v
         env:
           PYTHONPATH: packages/mcp-server
-      - name: Check sidecar syntax and run Node tests
+      - name: Check sidecar/UI syntax and run sidecar tests
         timeout-minutes: 3
         run: |
           node --check packages/antigravity-plugin/sidecars/swarm_board/main.mjs
-          node --check packages/antigravity-plugin/sidecars/swarm_board/wakeup_bridge.mjs
-          node --check packages/mcp-server/board_ui/app.js
-          node --check packages/mcp-server/board_ui/hive.js
+          node --check packages/antigravity-plugin/sidecars/swarm_board/ui/app.js
+          node --check packages/antigravity-plugin/sidecars/swarm_board/ui/hive.js
           node --test --test-timeout=30000 packages/mcp-server/tests/test_sidecar.mjs
+        env:
+          HERMES_SWARM_SIDECAR_DIR: ${{ github.workspace }}/packages/antigravity-plugin/sidecars/swarm_board
+          HERMES_A2A_MCP_DIR: ${{ github.workspace }}/packages/mcp-server
+
+  observer-ui-playwright:
+    needs: privacy-and-lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Install mcp-server Python runtime for real-backend UI tests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e "./packages/mcp-server[dev]"
+      - name: Install Playwright Chromium for headless Observer UI tests
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+      - name: Run headless Playwright Observer UI suite
+        timeout-minutes: 5
+        run: node --test --test-timeout=60000 packages/mcp-server/tests/test_observer_ui.mjs
         env:
           HERMES_SWARM_SIDECAR_DIR: ${{ github.workspace }}/packages/antigravity-plugin/sidecars/swarm_board
           HERMES_A2A_MCP_DIR: ${{ github.workspace }}/packages/mcp-server

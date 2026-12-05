@@ -1,31 +1,36 @@
 # Ready-to-submit Hermes Marketplace catalog entry for NousResearch/hermes-agent:
-#   Run `python scripts/prepare_hermes_catalog.py --sha <40-hex> --maintainer <your-github-handle> --out plugin-catalog/antigravity-hermes-bridge.yaml`
-#   inside your workflow before opening the PR to `NousResearch/hermes-agent`.
+#   Run `python scripts/prepare_hermes_catalog.py --sha <40-hex> --maintainer <github-handle> --out plugin-catalog/antigravity-hermes-bridge.yaml`
+#   before opening the PR to `NousResearch/hermes-agent`.
 name: antigravity-hermes-bridge
 title: Antigravity <-> Hermes Bridge
 repo: https://github.com/MAHDI-AQ/antigravity-hermes-bridge
-sha: "72f13728350a92ff3bf7e96c46b8d550083faf8e"
+sha: "93c8a8714baf365817ec0294fde200542078398d"
 subdir: packages/hermes-bridge
 description: >-
-  Antigravity <-> Hermes interoperability bridge for heterogeneous and local-model
-  agent teams. Registers first-class swarm_post, swarm_read, swarm_claim,
-  swarm_release, swarm_status, swarm_wait, and swarm_channel tools (plus
-  compaction-safe worker hooks gated on HERMES_SWARM_ID) to collaborate with an
-  Antigravity IDE session. Pairs with Antigravity IDE and the companion
-  Antigravity plugin + local MCP bridge in the same repository.
-  Disclosure: communicates strictly over loopback (127.0.0.1) with HERMES_SWARM_HTTP_URL
-  using an ephemeral per-swarm Bearer token (no .env, auth.json, or external
-  credential store reads), falls back atomically to board files in
-  HERMES_SWARM_BOARD_DIR, uses pure Python stdlib with zero pip dependencies,
-  zero binaries, zero self-updater, and zero off-machine telemetry.
-maintainer: Hermes-Swarm-Contributors
+  Antigravity <-> Hermes interoperability bridge for peer-to-peer multi-agent
+  teams. Unconditionally registers first-class swarm_post, swarm_read,
+  swarm_claim, swarm_release, swarm_status, swarm_wait, and swarm_channel tools,
+  compaction/steering/verify lifecycle hooks, and session-binding RPCs to
+  collaborate with a companion Antigravity IDE session.
+  Disclosure: communicates strictly over loopback http:// (127.0.0.1, localhost,
+  or ::1) with HTTP redirects disabled, proxy env bypassed, and zero secondary-token
+  retries on 401/403; authenticates with a per-worker scoped capability Bearer
+  token bound via plugin RPC or explicit HERMES_SWARM_* env (no .env, auth.json,
+  or external credential store reads); stores only session bindings in Hermes
+  ctx.state with zero direct disk board fallback; pure Python stdlib with zero
+  pip dependencies, zero private Hermes imports, zero binaries, zero self-updater,
+  and zero off-machine telemetry.
+maintainer: MAHDI-AQ
 tier: community
 category: tools
 requires_hermes: ">=0.21.4"
-version: "1.0.0"
-docs_url: https://github.com/MAHDI-AQ/antigravity-hermes-bridge/blob/72f13728350a92ff3bf7e96c46b8d550083faf8e/packages/hermes-bridge/README.md
+version: "2.0.0"
+docs_url: https://github.com/MAHDI-AQ/antigravity-hermes-bridge/blob/93c8a8714baf365817ec0294fde200542078398d/packages/hermes-bridge/README.md
 readme: true
 platforms: []
+known_issues:
+  - "Companion plugin: requires Antigravity IDE and the local MCP bridge from the same repository; outside a bound swarm session, hooks stay dormant and swarm_* tools return swarm_not_bound."
+  - "Standalone plugins are opt-in; enable after install with: hermes plugins enable antigravity-hermes-bridge"
 capabilities:
   provides_tools:
     - swarm_post
@@ -35,6 +40,9 @@ capabilities:
     - swarm_status
     - swarm_wait
     - swarm_channel
-  provides_hooks: []
+  provides_hooks:
+    - post_compaction
+    - pre_llm_call
+    - pre_verify
   provides_middleware: []
   requires_env: []

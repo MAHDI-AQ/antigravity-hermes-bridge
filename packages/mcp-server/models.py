@@ -1,4 +1,4 @@
-"""Canonical A2A v1.0 and Swarm v2 data models for the Hermes A2A bridge."""
+"""Canonical Swarm v2 data models for the Hermes Swarm bridge."""
 
 from __future__ import annotations
 
@@ -139,6 +139,28 @@ _MESSAGE_TYPE_ALIASES: dict[str, str] = {
 def now_iso() -> str:
     """Return an ISO 8601 UTC timestamp with millisecond precision."""
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def is_member_actively_waiting(
+    waiter_id: Any,
+    wait_expires_at: Any,
+    *,
+    now_dt: datetime | None = None,
+) -> bool:
+    """Return True iff `waiter_id` is non-empty and `wait_expires_at` has not expired."""
+    if not str(waiter_id or "").strip():
+        return False
+    exp_raw = str(wait_expires_at or "").strip()
+    if not exp_raw:
+        return True
+    try:
+        exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        cur_dt = now_dt if now_dt is not None else datetime.now(timezone.utc)
+        return exp_dt > cur_dt
+    except Exception:
+        return False
 
 
 def new_id(prefix: str = "") -> str:
@@ -930,130 +952,4 @@ def default_board_state(
         "messages": [],
         "frames": [],
         "updatedAt": ts,
-    }
-
-
-def build_hermes_agent_card(
-    catalog: dict[str, Any],
-    *,
-    profile: str = "default",
-    http_url: str | None = None,
-) -> dict[str, Any]:
-    """Build a canonical A2A v1.0 AgentCard describing the local Hermes worker runtime."""
-    default_model = catalog.get("default_model") or ""
-    default_provider = catalog.get("default_provider") or ""
-    toolsets = catalog.get("cli_toolsets", [])
-    skills: list[dict[str, Any]] = [
-        {
-            "id": "coding-worker",
-            "name": "Autonomous Coding & Shell Worker",
-            "description": (
-                "Executes scoped coding, debugging, file edits, git operations, and test runs inside a target "
-                "workspace or isolated git worktree using Hermes tools."
-            ),
-            "tags": ["coding", "terminal", "file", "worktree", "tests"],
-            "examples": [
-                "Implement the requested API handler in src/routes/users.py and run pytest.",
-                "Run in an isolated git worktree, fix failing unit tests, and summarize the diff.",
-            ],
-        },
-        {
-            "id": "research-and-web",
-            "name": "Web & Codebase Research Worker",
-            "description": "Searches codebases, reads docs, scrapes URLs, and returns cited findings.",
-            "tags": ["research", "web", "grep", "analysis"],
-            "examples": ["Investigate why module X fails on Windows and return exact file/line citations."],
-        },
-        {
-            "id": "multi-turn-session",
-            "name": "Stateful Context-Preserving Worker",
-            "description": (
-                "Resumes an existing A2A contextId (Hermes session_id) for follow-up fixes, "
-                "code-review iterations, and INPUT_REQUIRED continuations."
-            ),
-            "tags": ["multi-turn", "resume", "context", "review"],
-        },
-    ]
-
-    for skill_name in catalog.get("enabled_skills", [])[:20]:
-        skills.append({
-            "id": f"skill:{skill_name}",
-            "name": skill_name,
-            "description": f"Preload Hermes skill '{skill_name}' via config.skills.",
-            "tags": ["hermes-skill", skill_name],
-        })
-
-    interfaces: list[dict[str, Any]] = [
-        {
-            "url": "mcp://hermes-a2a",
-            "protocolBinding": "MCP-A2A-BRIDGE",
-            "protocolVersion": "1.0",
-        }
-    ]
-    if http_url:
-        interfaces.insert(0, {
-            "url": http_url.rstrip("/"),
-            "protocolBinding": "JSONRPC",
-            "protocolVersion": "1.0",
-        })
-        interfaces.append({
-            "url": f"{http_url.rstrip('/')}/v1",
-            "protocolBinding": "HTTP+JSON",
-            "protocolVersion": "1.0",
-        })
-
-    return {
-        "name": f"Hermes Worker ({profile})" if profile != "default" else "Hermes Dynamic A2A Worker",
-        "description": (
-            f"Dynamic Hermes Agent worker pool (default {default_model} via {default_provider}). "
-            "Supports per-task model/provider/reasoning/profile/toolset/skill overrides, isolated git "
-            "worktrees, multi-turn contextId session resume, hard cancellation, and parallel fan-out."
-        ),
-        "version": catalog.get("hermes_version") or "1.0.0",
-        "provider": {
-            "name": "Local Hermes Harness (Nous Research)",
-            "url": "https://hermes-agent.nousresearch.com/docs/",
-        },
-        "supportedInterfaces": interfaces,
-        "capabilities": {
-            "streaming": True,
-            "pushNotifications": False,
-            "extendedAgentCard": False,
-        },
-        "defaultInputModes": ["text/plain", "application/json", "image/png", "image/jpeg"],
-        "defaultOutputModes": ["text/plain", "application/json"],
-        "skills": skills,
-        "metadata": {
-            "profile": profile,
-            "defaultModel": default_model,
-            "defaultProvider": default_provider,
-            "aliases": catalog.get("aliases", {}),
-            "providers": catalog.get("providers", {}),
-            "profiles": catalog.get("profiles", ["default"]),
-            "toolsets": toolsets,
-            "dynamicControls": [
-                "model",
-                "provider",
-                "base_url",
-                "profile",
-                "reasoning",
-                "workdir",
-                "worktree",
-                "toolsets",
-                "skills",
-                "max_turns",
-                "run_budget_seconds",
-                "ignore_rules",
-                "ignore_user_config",
-                "safe_mode",
-                "auto_approve",
-                "checkpoints",
-                "role",
-                "role_prompt",
-                "channels",
-                "parent_task_id",
-                "parent_worker",
-                "fork_from",
-            ],
-        },
     }

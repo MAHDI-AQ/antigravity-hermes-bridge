@@ -1,9 +1,8 @@
-"""Local role-and-model policy loader and spawn gate for Hermes Swarm.
+"""User-level role-and-model policy loader and spawn gate for Hermes Swarm.
 
-Keeps personal engineering preferences (IDE frontier models, forbidden Hermes
-delegation roles, execution worker model defaults) strictly local on the user's
-machine (e.g. `~/.config/hermes-swarm/role_policy.json`) instead of embedding
-them inside the public plugin repository.
+Security boundary: policy is loaded ONLY from explicit `HERMES_SWARM_ROLE_POLICY`
+or user-level `~/.config/hermes-swarm/role_policy.json` (never from untrusted
+repository workspaces). Public default is `enforcement="off"`, `ide_only_roles=[]`.
 """
 
 from __future__ import annotations
@@ -13,42 +12,31 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any
 
-DEFAULT_IDE_ONLY_ROLES: tuple[str, ...] = (
-    "researcher",
-    "research",
-    "architect",
-    "design",
-    "planner",
-    "plan",
-    "consult",
-    "consultant",
-    "verifier",
-    "verify",
-    "reviewer",
-    "auditor",
-)
+import models
+
+DEFAULT_IDE_ONLY_ROLES: tuple[str, ...] = ()
 
 DEFAULT_HERMES_EXECUTION_ROLES: tuple[str, ...] = (
     "worker",
     "implementer",
+    "verifier",
+    "researcher",
     "monitor",
     "narrator",
 )
 
 DEFAULT_IDE_GUIDANCE = (
-    "IDE frontier subagents (`invoke_subagent`, `TypeName='self'`) own all thinking and "
-    "judgment work: research (history, docs, web), architecture/design, planning, specialist "
-    "consultations, and adversarial verification. Reserve Hermes `swarm_worker` processes "
-    "strictly for execution (`worker`/`implementer`, `monitor`, `narrator`): implementing "
-    "pre-designed specs, running builds, SSH/profiling/benchmark loops, and git/CI mechanics."
+    "Configure `~/.config/hermes-swarm/role_policy.json` to customize IDE-only roles, "
+    "enforcement (`off|warn|reject`), or default Hermes worker models."
 )
 
 DEFAULT_ROLE_POLICY: dict[str, Any] = {
     "version": 1,
-    "enforcement": "warn",
-    "ide_only_roles": list(DEFAULT_IDE_ONLY_ROLES),
+    "enforcement": "off",
+    "ide_only_roles": [],
     "hermes_execution_roles": list(DEFAULT_HERMES_EXECUTION_ROLES),
     "ide_subagent_preferences": {
         "tool": "invoke_subagent",
@@ -62,7 +50,7 @@ DEFAULT_ROLE_POLICY: dict[str, Any] = {
         "reasoning": None,
         "profile": None,
     },
-    "hub_and_spoke": True,
+    "model_context_limits": {},
 }
 
 _NAME_SEP_RE = re.compile(r"[-_]+")
@@ -74,14 +62,12 @@ def default_role_policy_path() -> Path:
 
 
 def candidate_role_policy_paths(workspace: str | None = None) -> list[Path]:
-    """Return ordered local policy candidate paths without reading network/repo secrets."""
+    """Return ordered user-level policy candidate paths (NEVER reads untrusted repo workspace files)."""
+    _ = workspace  # Deliberately ignored: untrusted repos must never override user security/model policy.
     candidates: list[Path] = []
     env_val = str(os.environ.get("HERMES_SWARM_ROLE_POLICY") or "").strip()
     if env_val and env_val.lower() not in ("default", "none", "off"):
         candidates.append(Path(env_val).expanduser())
-    if workspace and str(workspace).strip():
-        ws = Path(str(workspace).strip()).expanduser()
-        candidates.append(ws / ".hermes-swarm" / "role_policy.json")
     candidates.append(default_role_policy_path())
     candidates.append(Path.home() / ".hermes-swarm.json")
     return candidates
@@ -101,15 +87,16 @@ def _deep_merge_policy(base: dict[str, Any], override: dict[str, Any]) -> dict[s
                     merged_sub[sub_k] = sub_v
             out[key] = merged_sub
         elif key == "enforcement":
-            enf = str(val or "warn").strip().lower()
-            out[key] = enf if enf in ("off", "warn", "reject") else "warn"
+            enf = str(val or "off").strip().lower()
+            out[key] = enf if enf in ("off", "warn", "reject") else "off"
         else:
             out[key] = val
     return out
 
 
 def load_role_policy(workspace: str | None = None) -> dict[str, Any]:
-    """Load effective local role policy, falling back cleanly to public defaults."""
+    """Load effective user-level role policy, falling back cleanly to public defaults (`enforcement='off'`)."""
+    _ = workspace
     policy = copy.deepcopy(DEFAULT_ROLE_POLICY)
     policy["source"] = "default"
     policy["configured"] = False
@@ -131,7 +118,7 @@ def load_role_policy(workspace: str | None = None) -> dict[str, Any]:
             policy["load_error"] = f"Configured HERMES_SWARM_ROLE_POLICY file not found: {explicit}"
             return policy
     else:
-        for cand in candidate_role_policy_paths(workspace):
+        for cand in candidate_role_policy_paths():
             try:
                 if cand.is_file():
                     chosen = cand
@@ -147,6 +134,7 @@ def load_role_policy(workspace: str | None = None) -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise ValueError("role_policy JSON root must be an object")
         policy = _deep_merge_policy(policy, raw)
+        policy.pop("hub_and_spoke", None)
         policy["source"] = str(chosen)
         policy["configured"] = True
     except Exception as exc:
@@ -174,6 +162,23 @@ def _matching_ide_role(
     return None, ""
 
 
+def resolve_effective_worker_role(
+    raw_role: str | None,
+    *,
+    allow_ide_only_role: bool = False,
+) -> str:
+    """Resolve a canonical worker role compatible with `models.validate_worker_role`, honoring `allow_ide_only_role=True`."""
+    if raw_role is None or not str(raw_role).strip():
+        return models.Role.WORKER.value
+    role_norm = str(raw_role).strip().lower()
+    try:
+        return models.validate_worker_role(role_norm)
+    except ValueError:
+        if allow_ide_only_role and (role_norm in models.IDE_ROLES or role_norm in models._IDE_ROLE_ALIASES):
+            return models.Role.WORKER.value
+        raise
+
+
 def evaluate_worker_spawn_policy(
     raw_role: str | None,
     *,
@@ -181,19 +186,17 @@ def evaluate_worker_spawn_policy(
     policy: dict[str, Any] | None = None,
     allow_ide_only_role: bool = False,
 ) -> tuple[bool, str | None]:
-    """Check whether spawning a Hermes `swarm_worker` violates IDE-only role rules.
-
-    Returns `(allowed, message)` where `allowed=False` applies when
-    `enforcement == 'reject'` unless `allow_ide_only_role=True`.
-    """
+    """Check whether spawning a Hermes `swarm_worker` violates configured IDE-only role rules."""
     pol = policy if isinstance(policy, dict) else DEFAULT_ROLE_POLICY
     if allow_ide_only_role:
         return True, None
-    enf = str(pol.get("enforcement") or "warn").strip().lower()
+    enf = str(pol.get("enforcement") or "off").strip().lower()
     if enf == "off":
         return True, None
 
     ide_roles = {str(r).strip().lower() for r in (pol.get("ide_only_roles") or []) if str(r).strip()}
+    if not ide_roles:
+        return True, None
     matched, matched_via = _matching_ide_role(raw_role, worker_name=worker_name, ide_only_roles=ide_roles)
     if not matched:
         return True, None
@@ -219,7 +222,7 @@ def evaluate_worker_spawn_policy(
 
     warn = (
         f"Role policy advisory ({src}, enforcement='warn'): {matched_via}={matched!r} matches `ide_only_roles`. "
-        f"{guidance} Prefer `invoke_subagent(TypeName='self', Role=...)` for research, design, planning, and verification."
+        f"{guidance} Prefer `invoke_subagent(TypeName='self', Role=...)` for configured IDE-only roles."
     )
     return True, warn
 
@@ -233,7 +236,7 @@ def apply_worker_defaults(
     reasoning: str | None,
     profile: str | None,
 ) -> dict[str, str | None]:
-    """Fill omitted `swarm_worker` model/provider settings from local `hermes_worker_defaults`."""
+    """Fill omitted `swarm_worker` model/provider settings from user `hermes_worker_defaults`."""
     pol = policy if isinstance(policy, dict) else DEFAULT_ROLE_POLICY
     defaults = pol.get("hermes_worker_defaults")
     if not isinstance(defaults, dict):
@@ -255,3 +258,55 @@ def apply_worker_defaults(
         "reasoning": _pick(reasoning, "reasoning"),
         "profile": _pick(profile, "profile", treat_default_as_unset=True) or "default",
     }
+
+
+_CTX_LIMITS_LOCK = threading.Lock()
+_CTX_LIMITS_CACHE: dict[str, tuple[tuple[str, str, int, int], dict[str, int]]] = {}
+
+
+def get_model_context_limits(workspace: str | None = None) -> dict[str, int]:
+    """Return user-configured `{model_prefix_or_id_lower: context_limit}` from user `role_policy.json` (mtime-cached)."""
+    _ = workspace
+    env_val = str(os.environ.get("HERMES_SWARM_ROLE_POLICY") or "").strip()
+    if env_val.lower() in ("default", "none", "off"):
+        return {}
+
+    chosen: Path | None = None
+    sig: tuple[int, int] = (0, 0)
+    cands = [Path(env_val).expanduser()] if env_val else candidate_role_policy_paths()
+    for cand in cands:
+        try:
+            if cand.is_file():
+                st = cand.stat()
+                chosen = cand
+                sig = (int(st.st_mtime_ns), int(st.st_size))
+                break
+        except OSError:
+            continue
+    if chosen is None:
+        return {}
+
+    key = f"{env_val}|{chosen}"
+    full_sig = (env_val, str(chosen), sig[0], sig[1])
+    with _CTX_LIMITS_LOCK:
+        cached = _CTX_LIMITS_CACHE.get(key)
+        if cached is not None and cached[0] == full_sig:
+            return dict(cached[1])
+
+    pol = load_role_policy()
+    raw_limits = pol.get("model_context_limits")
+    parsed: dict[str, int] = {}
+    if isinstance(raw_limits, dict):
+        for mk, mv in raw_limits.items():
+            k = str(mk or "").strip().lower()
+            if not k:
+                continue
+            try:
+                v = int(mv)
+                if v > 0:
+                    parsed[k] = v
+            except (TypeError, ValueError):
+                continue
+    with _CTX_LIMITS_LOCK:
+        _CTX_LIMITS_CACHE[key] = (full_sig, parsed)
+    return dict(parsed)

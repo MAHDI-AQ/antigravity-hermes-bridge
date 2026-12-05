@@ -15,7 +15,7 @@ body:
         - mcp-server (packages/mcp-server)
         - antigravity-plugin (packages/antigravity-plugin)
         - hermes-bridge (packages/hermes-bridge)
-        - observer-ui (board_ui)
+        - observer-ui (packages/antigravity-plugin/sidecars/swarm_board/ui)
         - installer / docs
     validations:
       required: true
