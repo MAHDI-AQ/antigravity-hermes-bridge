@@ -33,3 +33,7 @@ Thumbs.db
 .idea/
 *.tmp
 .env
+
+# Local operator overrides (never committed)
+AGENTS.local.md
+.agents/local/

@@ -61,6 +61,10 @@ Run all checks from the repository root with bounded timeouts:
 
 Follow [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md) using `python scripts/install.py --non-interactive --json` and confirm `python scripts/doctor.py --json` reports `"ok": true`.
 
+## Local Operator Context (Optional, Gitignored)
+
+If a gitignored `AGENTS.local.md` file exists at the repository root (or local skills under `.agents/local/`), read it at session start for operator-specific workspace context. Never commit `AGENTS.local.md` or `.agents/local/`.
+
 ## Privacy & Cloud-Egress Guard (MANDATORY)
 
 Applies to **all** repositories (public **and** private), commits, PRs, gists, issues, and CI logs.

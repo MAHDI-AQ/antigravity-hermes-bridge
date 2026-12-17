@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -78,6 +79,19 @@ ROLE_TERM_EXEMPT_PREFIXES = (
 )
 
 
+def _is_git_tracked(root: Path, rel: str) -> bool:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return res.returncode == 0
+    except OSError:
+        return True
+
+
 def scan_repo(root: Path = REPO_ROOT) -> list[dict[str, object]]:
     findings: list[dict[str, object]] = []
     self_path = Path(__file__).resolve()
@@ -89,6 +103,8 @@ def scan_repo(root: Path = REPO_ROOT) -> list[dict[str, object]]:
         if p.suffix.lower() not in TEXT_SUFFIXES or p.stat().st_size > 2_000_000:
             continue
         rel = p.relative_to(root).as_posix()
+        if (rel == "AGENTS.local.md" or rel.startswith(".agents/local/")) and not _is_git_tracked(root, rel):
+            continue
         try:
             lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError as exc:
